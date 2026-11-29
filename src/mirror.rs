@@ -218,6 +218,37 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
         }
     }
 
+    /// [`Self::read_cached`] for several positions at once, `out[i]` from `lbas[i]`: staged blocks and cache hits copied, and every miss read together ([`Self::read_many`], the reads in flight at once where the device can), then kept in the cache as `read_cached` keeps a miss.
+    /// For an index walk that steps several keys a level at a time ([`crate::hamt::Hamt::locate_many`]): one key's walk read its nodes one after another, a device round trip each (ferros's Pro, 2026-11-28: a kist's 49 MB capsule spent most of its 526 ms read in some two thousand single-block reads of its pieces' index paths).
+    pub fn read_cached_many(&mut self, lbas: &[u64], out: &mut [Block]) -> Result<()> {
+        let mut missed: Vec<usize> = Vec::new();
+        for (i, &lba) in lbas.iter().enumerate() {
+            if let Some((_, b)) = self.pending.iter().rev().flat_map(|batch| batch.iter().rev()).find(|(l, _)| *l == lba) {
+                out[i].copy_from_slice(b);
+                continue;
+            }
+            self.uses += 1;
+            match self.cache.binary_search_by_key(&lba, |e| e.0) {
+                Ok(k) => {
+                    self.cache[k].1 = self.uses;
+                    out[i].copy_from_slice(&self.cache[k].2[..]);
+                }
+                Err(_) => missed.push(i),
+            }
+        }
+        if missed.is_empty() {
+            return Ok(());
+        }
+        let want: Vec<u64> = missed.iter().map(|&i| lbas[i]).collect();
+        let mut got: Vec<Block> = alloc::vec![ZERO_BLOCK; want.len()];
+        self.read_many(&want, &mut got)?;
+        for (&i, b) in missed.iter().zip(&got) {
+            out[i].copy_from_slice(b);
+            self.cache_put(lbas[i], b);
+        }
+        Ok(())
+    }
+
     /// Write out everything staged: one verified batch on each device (see [`Self::write_verified_batch`]). A position staged twice keeps its last block.
     pub fn drain(&mut self) -> Result<()> {
         if self.pending.is_empty() {

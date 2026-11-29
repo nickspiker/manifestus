@@ -286,6 +286,97 @@ impl Hamt {
         }
     }
 
+    /// [`Self::locate`] for several keys at once, `out[i]` for `keys[i]`: the walks step together a level at a time, each level's blocks read in one [`Tract::read_cached_many`] (the index cache's misses in flight together where the device can), and each distinct block checked and decoded once for every key it carries.
+    /// Every check `locate` makes is made: each block's seal against the pointer that named it, its positions inside the tract, its depth, the leaf's key, the furrows' fit and their runs.
+    /// One key's walk reads its nodes one after another, a device round trip each, and a large value's pieces are keys spread over the whole tree, so its read walked to a fresh leaf and a node or two below the cached top at every piece (ferros's Pro, 2026-11-28: about two thousand single-block reads in a 49 MB kist's 526 ms launch).
+    /// Any key's walk failing fails the whole call, as the caller's read of those pieces fails at the first.
+    pub fn locate_many<A: BlockDev, B: BlockDev>(
+        &mut self,
+        mirror: &mut Mirror<A, B>,
+        tract: &Tract,
+        keys: &[[u8; 32]],
+    ) -> Result<Vec<Located>> {
+        let mut out: Vec<Located> = (0..keys.len()).map(|_| Located::Absent).collect();
+        let Some(root) = self.root.clone() else { return Ok(out) };
+        // The keys still walking: (the key's index, the pointer it is at, its depth there).
+        let mut walking: Vec<(usize, Child, u8)> = (0..keys.len()).map(|i| (i, root.clone(), 0)).collect();
+        while !walking.is_empty() {
+            // Dirty nodes are in memory: each key goes down thru them to its first committed pointer, or to its end (absent).
+            let mut at: Vec<(usize, [u8; 32], u64, u8)> = Vec::with_capacity(walking.len());
+            for (i, mut c, mut depth) in walking.drain(..) {
+                loop {
+                    match c {
+                        Child::Dirty(idx) => {
+                            let node = &self.arena[idx];
+                            debug_assert_eq!(node.depth, depth);
+                            match &node.children[chunk(&keys[i], depth) as usize] {
+                                None => break,
+                                Some(next) => {
+                                    c = next.clone();
+                                    depth += 1;
+                                }
+                            }
+                        }
+                        Child::Committed { hash, lba } => {
+                            at.push((i, hash, lba, depth));
+                            break;
+                        }
+                    }
+                }
+            }
+            if at.is_empty() {
+                break;
+            }
+            // Each distinct pointer read and decoded once: the root and the nodes near it carry many keys.
+            let mut ptrs: Vec<(u64, [u8; 32])> = at.iter().map(|&(_, hash, lba, _)| (lba, hash)).collect();
+            ptrs.sort_unstable();
+            ptrs.dedup();
+            let lbas: Vec<u64> = ptrs.iter().map(|p| p.0).collect();
+            let mut blocks: Vec<Block> = vec![ZERO_BLOCK; lbas.len()];
+            tract.read_cached_many(mirror, &lbas, &mut blocks)?;
+            let mut docs: Vec<Option<TractDoc>> = Vec::with_capacity(ptrs.len());
+            for (p, b) in ptrs.iter().zip(&blocks) {
+                docs.push(doc_of(b, p.0, &p.1, tract.len)?);
+            }
+            for (i, hash, lba, depth) in at {
+                // Found: `ptrs` holds every pointer of `at`, sorted and deduplicated above.
+                let k = ptrs.binary_search(&(lba, hash)).unwrap();
+                match &docs[k] {
+                    // Zeroed: a fast-deleted target, absent.
+                    None => {}
+                    Some(TractDoc::Node(node)) => {
+                        node_at_depth(node, lba, depth)?;
+                        if let Some(c) = &node.children[chunk(&keys[i], depth) as usize] {
+                            walking.push((i, c.clone(), depth + 1));
+                        }
+                    }
+                    Some(TractDoc::Lone { key, value }) => {
+                        if key == &keys[i] {
+                            out[i] = Located::Lone(value.clone());
+                        }
+                    }
+                    Some(TractDoc::Direct { key, size, furrows }) => {
+                        if key == &keys[i] {
+                            furrows_fit(*size, furrows.len())?;
+                            out[i] = Located::Furrows { size: *size, furrows: furrows.clone() };
+                        }
+                    }
+                    Some(TractDoc::Extent { key, size, runs }) => {
+                        if key == &keys[i] {
+                            let furrows = expand_runs(runs, *size, tract.len)?;
+                            furrows_fit(*size, furrows.len())?;
+                            out[i] = Located::Furrows { size: *size, furrows };
+                        }
+                    }
+                    Some(TractDoc::Furrow { .. }) => {
+                        return Err(Error::Corrupt("furrow reached via index walk".into()));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     // ======================================================================== put ====================================================================
 
     /// Insert or overwrite. Leaf (and furrow) blocks are appended to the tract IMMEDIATELY (VAULT.md write path: object first, index second); the index path goes dirty in RAM until `flush`. A refused append (Fenced/TractFull) leaves no side effects — the delta is rolled back to its entry state.

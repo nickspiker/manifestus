@@ -165,6 +165,19 @@ impl Tract {
         mirror.read_cached(self.base + lba, buf)
     }
 
+    /// [`Self::read_cached`] for several tract positions at once ([`Mirror::read_cached_many`]: the misses read together).
+    pub fn read_cached_many<A: BlockDev, B: BlockDev>(&self, mirror: &mut Mirror<A, B>, lbas: &[u64], out: &mut [Block]) -> Result<()> {
+        let mut dev: Vec<u64> = Vec::with_capacity(lbas.len());
+        for &lba in lbas {
+            // WHY: each position is a pointer read off a checked node; one past the tract would read another region's blocks (the same refusal as `read_cached`).
+            if lba >= self.len {
+                return Err(Error::Bounds(lba));
+            }
+            dev.push(self.base + lba);
+        }
+        mirror.read_cached_many(&dev, out)
+    }
+
     /// Consecutive tract blocks from `lba` as one read (no ring wrap inside: callers cut their runs at consecutive positions, which a wrap breaks).
     pub fn read_run<A: BlockDev, B: BlockDev>(&self, mirror: &mut Mirror<A, B>, lba: u64, out: &mut [Block]) -> Result<()> {
         // WHY/PROOF: `lba` is a furrow position read off a leaf block; `lba + out.len()` wrapped for an lba near u64::MAX, passed the old compare, and `base + lba` then wrapped into the spine; the subtraction form checks lba first so `len - lba` is defined, and forms no sum.

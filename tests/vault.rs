@@ -1111,3 +1111,76 @@ fn locate_then_check_matches_get() {
     assert!(checked(&mut v, &key(1), &key(1), 0).is_err());
     assert!(v.get(&key(1)).is_err());
 }
+
+/// A FileDev that counts its single reads and its scattered reads (`read_many` calls), for `locate_many_matches_locate`.
+struct Batched {
+    inner: FileDev,
+    singles: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    many: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl BlockDev for Batched {
+    fn block_count(&self) -> u64 {
+        self.inner.block_count()
+    }
+    fn read(&mut self, lba: u64, buf: &mut manifestus::Block) -> manifestus::Result<()> {
+        self.singles.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.read(lba, buf)
+    }
+    fn read_many(&mut self, lbas: &[u64], out: &mut [manifestus::Block]) -> manifestus::Result<()> {
+        self.many.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.read_many(lbas, out)
+    }
+    fn write(&mut self, lba: u64, buf: &manifestus::Block) -> manifestus::Result<()> {
+        self.inner.write(lba, buf)
+    }
+    fn flush(&mut self) -> manifestus::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// `locate_many` gives what `locate` gives key by key (lone values, furrowed values, absent keys, a deleted key, a key named twice), and reads the index a level a call: no single-block reads, and as many scattered reads as the tree is deep (ferros's Pro, 2026-11-28: a 49 MB capsule's pieces walked one at a time, about two thousand single-block reads).
+#[test]
+fn locate_many_matches_locate() {
+    use manifestus::Located;
+    let dir = TempDir::new().unwrap();
+    let (pa, pb) = paths(&dir, "many");
+    {
+        let mut v = open_vault(&pa, &pb, RING + (1 << 14));
+        let big: Vec<u8> = (0..9_000u32).map(|i| (i * 13 + 1) as u8).collect();
+        let items: Vec<([u8; 32], Vec<u8>)> = (0..(1u64 << 11)).map(|i| (key(i), if i % 5 == 0 { big.clone() } else { val(i) })).collect();
+        for chunk in items.chunks(1 << 8) {
+            let refs: Vec<(&[u8; 32], &[u8])> = chunk.iter().map(|(k, x)| (k, x.as_slice())).collect();
+            v.put_batch(&refs, 1_000).unwrap();
+        }
+        assert!(v.delete(&key(7), 1_001).unwrap());
+    }
+    let singles = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let many = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let a = Batched { inner: FileDev::open(&pa).unwrap(), singles: singles.clone(), many: many.clone() };
+    let b = Batched { inner: FileDev::open(&pb).unwrap(), singles: singles.clone(), many: many.clone() };
+    let mut v = Vault::open(Mirror::new(a, b), HOST_RING_LOG2, 2_000, DeletePolicy::UnlinkOnly).unwrap();
+    // Present keys spread over the tree, the deleted one, two never stored, and one named twice.
+    let mut keys: Vec<[u8; 32]> = (0..(1u64 << 4)).map(|i| key(i * 97 + 3)).collect();
+    keys.push(key(7));
+    keys.push(key(1 << 20));
+    keys.push(key(1 << 21));
+    keys.push(key(3));
+    let (s0, m0) = (singles.load(std::sync::atomic::Ordering::Relaxed), many.load(std::sync::atomic::Ordering::Relaxed));
+    let got = v.locate_many(&keys).unwrap();
+    let (s1, m1) = (singles.load(std::sync::atomic::Ordering::Relaxed), many.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(s1 - s0, 0, "the walk reads no block on its own");
+    assert!(m1 - m0 <= 6, "a scattered read a level: {} for a tree of 2^11 keys", m1 - m0);
+    for (k, g) in keys.iter().zip(&got) {
+        assert_eq!(g, &v.locate(k).unwrap());
+    }
+    assert_eq!(got[keys.len() - 4], Located::Absent, "the deleted key");
+    assert_eq!(got[keys.len() - 3], Located::Absent);
+    assert!(matches!(got[0], Located::Furrows { .. } | Located::Lone(_)));
+    assert!(got.iter().filter(|g| matches!(g, Located::Furrows { .. })).count() > 0, "some furrowed values among them");
+    // Once cached, a second call reads nothing at all.
+    let m2 = many.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(v.locate_many(&keys).unwrap(), got);
+    assert_eq!(many.load(std::sync::atomic::Ordering::Relaxed), m2, "every block of the walk in the index cache");
+    assert!(v.locate_many(&[]).unwrap().is_empty());
+}

@@ -746,6 +746,18 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         hamt.locate(ring.mirror(), tract, key)
     }
 
+    /// [`Self::locate`] for several keys at once ([`crate::hamt::Hamt::locate_many`]): the walks a level at a time, each level's reads in flight together where the device can.
+    pub fn locate_many(&mut self, keys: &[[u8; 32]]) -> Result<Vec<crate::hamt::Located>> {
+        let Self { ring, tract, hamt, .. } = self;
+        hamt.locate_many(ring.mirror(), tract, keys)
+    }
+
+    /// Scattered tract positions into `out` (`out[i]` from `lbas[i]`), unchecked, with the reads in flight together where the device can ([`BlockDev::read_many`]; staged blocks read as staged): several located values' furrows at once, for [`crate::hamt::check_furrows`].
+    pub fn read_tract_many(&mut self, lbas: &[u64], out: &mut [Block]) -> Result<()> {
+        let Self { ring, tract, .. } = self;
+        tract.read_many(ring.mirror(), lbas, out)
+    }
+
     /// Consecutive tract positions from `lba` into `out` as one read, unchecked (staged blocks read as staged): a located value's furrows, for [`crate::hamt::check_furrows`].
     pub fn read_tract_run(&mut self, lba: u64, out: &mut [Block]) -> Result<()> {
         let Self { ring, tract, .. } = self;
