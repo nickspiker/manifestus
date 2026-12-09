@@ -18,7 +18,7 @@ std = ["blake3/std", "vsf/std"]
 blake3 = { version = "1", default-features = false, features = ["pure"] }
 # EWE + typed fields for spine entries / furrows / HAMT nodes. No text features — the engine uses d/u/h/e types only, never x.
 vsf = { version = "0.11", path = "../vsf", default-features = false }
-# The two engine maps (LiveSet, reap furrow_owners). hashbrown IS std's HashMap — same O(1) behavior (preserving the vault.rs HashMap PROOF), available under no_std. Keys are u64 positions / BLAKE3 outputs, so bucket-collision attacks are not a concern for the default hasher.
+# The reap's furrow_owners map and retired set (hamt.rs) and the live-map check (vault.rs live_map_divergence); the LiveSet itself left hashbrown for a direct index by position on 2026-11-13. hashbrown IS std's HashMap, same O(1) behavior, available under no_std. Keys are u64 positions / BLAKE3 outputs, so bucket-collision attacks are not a concern for the default hasher.
 hashbrown = { version = "0.15", default-features = false, features = ["default-hasher"] }
 
 # Structural vault inspector (vsfinfo-style). Host-only — it backs the device with FileDev.

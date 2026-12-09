@@ -16,7 +16,7 @@ This engine has no someone-else's-layer to defer to, so it does all three jobs w
 
 **Two orthogonal properties — don't conflate them.** *Redundancy* and *crash-proofness* are separate here, bought by separate mechanisms, and only one is the unusual one.
 
-- **Redundancy** — surviving a bad block or a dead device — is what the two mirror rings buy, and it rests on the founding trade: *flash is cheap, correctness is not.* Two full rings + write-then-read-back-verify + relocate-don't-repair is ~2× flash, ~2× write bandwidth, ~2× write power, spending the abundant resource to insure the scarce one. On commodity flash that is nearly free. But this part is **old** — RAID-1, ZFS `copies=2` (mirroring), T10-PI (verify-on-write), ZFS/btrfs (content-seal + COW). The only twist is the *altitude*: running it unprivileged, per-app, in userspace on one phone-class device an FTL already manages, instead of in the kernel or a volume manager.
+- **Redundancy** — surviving a bad block or a dead device — is what the two mirror rings buy, and it rests on the founding trade: *flash is cheap, correctness is not.* Two full rings + write-then-read-back-verify + relocate-don't-repair is ~2× flash, ~2× write bandwidth, ~2× write power, spending the abundant resource to insure the scarce one. On commodity flash that is nearly free. But this part is **old** — RAID-1, ZFS `copies=2` (mirroring), T10-PI (verify-on-write), ZFS/btrfs (content-seal + COW). The only twist is the *altitude*: running it unprivileged, per-app, in userspace on one handheld-class device an FTL already manages, instead of in the kernel or a volume manager.
 
 - **Crash-proofness** — a kill at *any* byte boundary leaves the store committed-or-absent, deterministically, with **no recovery pass** — is a property of the *commit protocol*, not the redundancy. It would hold on a **single** ring with no mirror at all. The spine entry is the atomic transaction point; generations + the rollback fence + heartbeat give "put `0..G` intact, put `G` fully absent, never partial." There is no journal, no fsck, no separate recovery code, because **the recovery path *is* the open path**, run on every boot. The kill harness is the proof, not a slogan: kill -9 at every byte offset across a write, reopen, and it comes up correct **100% of the time, every time** — plus the pinned counter-example that a single corrupt spine slot can't deflect the head-search bisect to a stale generation.
 
@@ -33,7 +33,7 @@ Redundancy protects against the medium; crash-proofness protects against the int
 ├─────────────────────────────────────────────────────────────┤
 │  Tract         two-cursor log ring: blind appends at the    │
 │                plow, windowed cleaning at the reap,         │
-│                rollback fence, zero-delete                  │
+│                rollback fence                               │
 ├─────────────────────────────────────────────────────────────┤
 │  Ring (spine)  generation-numbered commit objects,          │
 │                hash-chained, binary-searched head;          │
@@ -157,6 +157,7 @@ Every quantity on disk is EWE-encoded (vsf's exponential width encoding): intege
 - The generation counter never wraps, never saturates, never needs a migration. Generation 10¹⁸ encodes in a few more bytes than generation 10.
 - Full generations are also what make two mirrors comparable after unbounded divergence: a restored backup or a stale SD card is internally perfect on both sides, and only an unbounded counter can say which one is newer.
 - Tract length is arbitrary — grow the device, fallocate, commit the new geometry in the next spine entry; growth is a transaction with the same killswitch semantics as every other write.
+- Full is full. A device of a fixed size says so (`BlockDev::max_blocks`; a host file has no bound): the vault grows its tract into the last blocks and then answers `Error::TractFull`, never a guess. A sixteenth of such a tract is kept from a value's own blocks (`Tract::put_reserve`), so a full vault can always delete and reap the space back; a removal's own index writes run inside `Vault::with_reserve_waived`.
 - The plow position is a monotone total that counts forever; its wrapped position and lap count are derived, not stored.
 - No field anywhere in the format has a "we'll widen it later." There is no year-ten 2³² surprise because there is no 2³² anything.
 
@@ -172,7 +173,7 @@ Values are unlimited too: an extent leaf records (start, count) runs, not per-bl
 
 Data is written **once**.
 There is no journal, so there is no double-write tax and no replay on open.
-Delete is O(1) plus furrow count: zero the blocks — flash erases to zero, so zero *is* the deleted state; the index pointer goes stale and the reap retires the slots.
+Delete unlinks the value from the index (copy-on-write, like a put) and commits; the reap retires the slots. What else it does is the embedder's stated choice, a required argument of every open (`DeletePolicy`): `UnlinkOnly` leaves the blocks as they are, for a host file or any flash with a vendor FTL under it, where a zero-write erases nothing; `ZeroIsErase` zeroes every block on both mirrors first, and is right only where the engine commands raw NAND whose erased state is zero.
 Open finds the head in ~9 reads regardless of vault size: one bootstrap read plus a binary search over the 256-slot ring, with no dependence on the OS for so much as the file length.
 
 ## What isn't here
@@ -183,45 +184,57 @@ The design is what was removed:
 - **No superblock.** Geometry rides in every commit object.
 - **No journal.** Data is written once, where it lives.
 - **No allocator, no free list.** Appends land at the plow; the reap retires dead space behind it.
-- **No tombstones.** Zero is the deleted state.
+- **No tombstones.** A delete unlinks; nothing marks where the value was.
 - **No reverse maps.** Blocks self-address.
 - **No wear-leveling subsystem.** Rotation is arithmetic.
 - **No garbage collector.** Advancing is collecting.
 - **No recovery mode.** Opening is recovering.
 - **No ownership.** The vault has no provenance metadata. Blocks belonging to an uninstalled app are indistinguishable from live blocks — the plow will not reclaim them. The layer above must maintain a bundle: a VSF object keyed to the app's ihi, recording every key written, consumed as the uninstall manifest.
 
-Two runtime dependencies (blake3 and vsf), ~2,400 lines of engine, and every structural decision falls out of one rule: a block is sealed, empty, or corrupt, and nothing else is believed.
+Three runtime dependencies (blake3, vsf and hashbrown, plus libc on a unix host), about 7,200 lines in `src`, and every structural decision falls out of one rule: a block is sealed, empty, or corrupt, and nothing else is believed.
 
 ## Quick start
 
 ```rust
-use manifestus::{FileDev, Mirror, Vault, HOST_RING_LOG2};
+use manifestus::{DeletePolicy, FileDev, Mirror, Vault, HOST_RING_LOG2};
 
 let a = FileDev::create(path_a, 256 + 16384)?;   // 256-slot ring + 64MB tract
 let b = FileDev::create(path_b, 256 + 16384)?;
-let mut vault = Vault::open(Mirror::new(a, b), HOST_RING_LOG2, now)?;
+let mut vault = Vault::open(Mirror::new(a, b), HOST_RING_LOG2, now, DeletePolicy::UnlinkOnly)?;
 
 vault.put(&key, b"value", now)?;                  // durable on return
 let v = vault.get(&key)?;
-vault.delete(&key, now)?;                         // durable on return
+vault.delete(&key, now)?;                         // durable on return; false if the key was absent
 ```
 
-Keys are 32-byte hashes — deriving them is your job (`blake3::derive_key` over your logical key, or a passless-derived key).
+`now` is the caller's clock as an `i64` (Eagle Time oscillations by the stack's convention); the engine records it and never interprets it.
+
+Keys are 32-byte hashes — deriving them is your job (`blake3::derive_key` over your logical key, or a tohu-derived key).
 Values up to ~3.9KB live inline in a single leaf; larger values shard into furrows transparently.
 A vault opens from whatever it finds: an existing spine resumes at its committed head, a genuinely empty device gets genesis, and anything in between is refused, loudly.
+
+Beside the three operations:
+
+- `Vault::open_lazy` returns after the head search and serves reads at once; the walk that finds what is live is the caller's to step (`settle_step`), and every write finishes it first.
+- `put_batch` and `apply_batch` (puts and deletes together) land many keys in one commit.
+- `locate` gives a value's index walk apart from its furrows' checks, so a reader may check the furrows on other threads; `locate_many` and `read_tract_many` look up and read many pieces in batched reads.
+- `Vault::open_repairing` is the explicit salvage for an index with stale or dangling pointers: it prunes them, commits, and reports what was dropped. Never the default open.
+- `reclaim_ahead` reaps one window when the embedder is idle; `engine_stats`, `live_bytes` and `live_counts` report.
+
+Two host tools come with the crate. `vaultinfo` decodes a ring file (or both mirror sides) structurally and runs a spec checklist, with no decryption. `vaultfix` runs `open_repairing` on the files it is given and WRITES to them: operate on copies.
 
 ## Boundaries
 
 Know what you're holding:
 
-- **Version 0.0.0.** The API will move. The on-disk format is governed by per-entry schema ids and can evolve at generation boundaries, but don't mistake either for stable.
-- **Unix only, for now.** `FileDev` is `cfg(unix)`; Windows needs a FILE_FLAG_NO_BUFFERING backend that doesn't exist yet. The engine itself only needs a `BlockDev` — bring your own anywhere else.
-- **One process, one writer.** No file locking, no concurrent access; the application layer serializes (Photon uses a mutex).
+- **Version 0.0.5.** The API will move. The on-disk format is governed by per-entry schema ids and can evolve at generation boundaries, but don't mistake either for stable.
+- **`FileDev` is unix and Windows.** Linux and Android open O_DIRECT, macOS sets F_NOCACHE; Windows is buffered with a data-sync flush (std exposes no cache bypass there), as is a filesystem that refuses O_DIRECT, so on those the read-back verifies thru the cache. `FileDev::direct` says which mode is live. The engine itself only needs a `BlockDev` — bring your own anywhere else.
+- **One process, one writer.** A `FileDev` holds an exclusive advisory lock on its file for the life of the handle (flock on unix, LockFileEx on Windows), and a second open fails with `Error::Busy`. Inside the process there is no concurrent access; the application layer serializes (Photon uses a mutex).
 - **Point lookups only.** No ranges, no iteration, no queries — deliberately. The vault answers one question: what bytes live under this key.
 - **Recovery ladder is v0-shallow.** A spine-destroyed vault with sealed tract data is detected and protected, but the full tract-scan rebuild is specified, not yet implemented.
 - **Bad-block relocation is designed, not built — and splits on the storage profile.** Today `Mirror::read` routes to the first present device and does not consult the sibling when a block reads Corrupt; healing a bad block requires an explicit whole-ring `verified_replicate`. The intended fix is **relocation, not repair** — deliberately, because repair means reconciliation (block N differs between rings: which is truth, rewrite A from B or B from A, what about a mid-torn-write, what about generations) and that is a hairball. Relocation never creates two competing versions of one logical block, so there is nothing to reconcile. The mechanics differ by whether something below us already remaps bad blocks:
 
-  **Host profile (managed flash — phones, SSDs; the case today).** The FTL under us already does wear-leveling + bad-block remapping, and owns the physical truth. So we stay **stateless**: write → verify → on failure relocate forward and rewrite the ref (tract) or burn a generation (ring), and just re-try the sector on the next pass — a slot that failed once may well succeed next time because the FTL remapped it. No tombstone map of our own; the layer below is the map.
+  **Host profile (managed flash — handheld devices, SSDs; the case today).** The FTL under us already does wear-leveling + bad-block remapping, and owns the physical truth. So we stay **stateless**: write → verify → on failure relocate forward and rewrite the ref (tract) or burn a generation (ring), and just re-try the sector on the next pass — a slot that failed once may well succeed next time because the FTL remapped it. No tombstone map of our own; the layer below is the map.
 
   **Kernel profile (raw NAND we manage ourselves — the ferros destination).** Now *we* are the FTL: no layer below remaps, so a bad block stays bad forever. Here the tombstone earns its keep — a **bad-block tombstone** (distinct from the deleted-zero: zero = free/deleted; a bad-block marker = "never hand this slot out again"). Both paths **read/check-for-tombstone, then write/verify**, so a persistent bad slot isn't re-paid every pass. *Only if* that per-write check proves too costly at scale does an explicit bad-block **map** (or a RAM cache rebuilt at open, like `TODO(scale)`) become worth its complexity — not before.
 
@@ -231,8 +244,8 @@ Know what you're holding:
   - The **index/extent re-point (tract) or the new spine entry (ring) is the commit**; any tombstone is advisory. If a tombstone write to bad media *also* fails, that is more confirmation, not a problem — the orphaned block is dead the moment the reference moved off it.
 
   This is the append-only/COW grain the store already has (the plow writes forward; the ring's generation counter has no ceiling), and it composes with the reap (a dead/tombstoned block is another slot to retire). Tracked as `TODO(read-repair)` in `src/mirror.rs`. Needed before the calls/attachments layer, where one bad block in a multi-thousand-block recording must self-heal rather than surface as Corrupt.
-- **Kernel profile is the destination, not the claim.** no_std core and HAL backends land with the ferros integration phase.
-- **Petabyte tracts are a format reality, not yet an implementation one.** The on-disk format has no size ceiling anywhere (EWE integers, constant-fragment extent leaves, size-independent spine), but the host implementation keeps a RAM live-map (one entry per live block) and rebuilds it with a full index walk at open. Both are caches — blocks self-address, so liveness is answerable from the index itself — and both retire with the kernel-profile port. Tracked in `src/vault.rs` (`TODO(scale)`).
+- **Kernel profile: the core is there, raw NAND is not.** Without the `std` feature the engine is no_std + alloc, and ferros runs it in its vault process over its own `BlockDev`. That is still managed flash (UFS); the raw-NAND profile described above is the destination, not the claim.
+- **Petabyte tracts are a format reality, not yet an implementation one.** The on-disk format has no size ceiling anywhere (EWE integers, constant-fragment extent leaves, size-independent spine), but the host implementation keeps a RAM live-map (one entry per live block) and rebuilds it with an index walk at open (`Vault::open_lazy` defers that walk, it does not remove it). Both are caches — blocks self-address, so liveness is answerable from the index itself — and both retire with the kernel-profile port. Tracked in `src/vault.rs` (`TODO(scale)`).
 - **Migrating-ring endgame is spec'd, not built.** v1 uses a dedicated residence band; the tract-pooled variant (residences carved from clean tract space — one wear pool, the whole device) is deliberately deferred to the raw-NAND target. See RING.md "Migrating Rings".
 - **Bundle maintenance is required for clean uninstall.** manifestus cannot enumerate blocks by provenance. Without a bundle, uninstalled app data persists in the HAMT until explicitly deleted. This is a ferros integration concern, not an engine concern — but ignoring it leaks storage permanently.
 
@@ -243,12 +256,12 @@ Deviations from spec (uniform body-hash sealing, monotone cursors, heartbeat gen
 
 ## Status
 
-Engine complete and kill-tested on the host profile: 62 tests across nine suites, including four kill -9 harnesses (block, ring, vault, and mid-migration), a multi-lap large-value migration test, and a legacy-format self-migration test.
-Photon's `FlatStorage` rides it as the first consumer; battle-soak in real use precedes any crates.io publish.
+Engine complete and kill-tested on the host profile: 95 tests across thirteen suites, including four kill -9 harnesses (block, ring, vault, and mid-migration), a multi-lap large-value migration test, a legacy-format self-migration test, and the full-vault and memory tests that came from ferros's devices.
+Photon rides it thru kete, and ferros's vault process runs the no_std core.
 
 ## Terminology
 
-manifestus stores bytes and asks no names, but the layer above keys its bundle on the app's ***ihi*** — the provable identity (handle-layer: `handle_proof`) under which an app's written keys are recorded for the uninstall manifest (see "No ownership", above). The shared identity vocabulary (*ihi*, *ira*, *wairua*, *whakaira*, the chip states) is defined in the cross-stack glossary: `GLOSSARY.md` in the ferros repo.
+manifestus stores bytes and asks no names, but the layer above keys its bundle on the app's ***ihi*** — the provable identity (handle-layer: `handle_proof`) under which an app's written keys are recorded for the uninstall manifest (see "No ownership", above). The shared identity vocabulary (*ihi*, *ira*, *wairua*, *whakaira*, the chip states) is defined in the cross-stack glossary: `docs/GLOSSARY.md` in the ferros repo.
 
 ---
 

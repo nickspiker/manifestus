@@ -1342,7 +1342,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     }
 
     /// RECLAIM AHEAD — the reap an embedder runs at its own idle edge, so callers' commits stop paying for it.
-    /// The inline ladders (put's TractFull arm, maybe_reap after each commit) reclaim INSIDE whichever caller's commit meets the shortage: field 2026-10-21, a phone taking in 256 KiB attachment chunks saw single-chunk commits of 3.3 s and 5.7 s while the ladder reaped, rescued and grew under them.
+    /// The inline ladders (put's TractFull arm, maybe_reap after each commit) reclaim INSIDE whichever caller's commit meets the shortage: field 2026-10-21, a device taking in 256 KiB attachment chunks saw single-chunk commits of 3.3 s and 5.7 s while the ladder reaped, rescued and grew under them.
     /// One bounded window per call (at most RECLAIM_WINDOW_MAX blocks, and at most half the clean space so the retiring flush always has room), so an op arriving mid-step waits for one small window; the embedder calls again only while it stays idle.
     /// Wants clean space of at least an eighth of the tract, and dead space under the quarter that maybe_reap acts on inline.
     pub fn reclaim_ahead(&mut self, now: i64) -> Result<Reclaim> {
