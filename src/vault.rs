@@ -1567,6 +1567,18 @@ pub struct Replicated {
     pub tract_copied: u64,
 }
 
+/// What a replication pass found before it copied anything: each side's newest valid generation and its size in blocks, and which way the copy went.
+/// The embedder logs it, so a log of a healed open says which copy was behind and by how much (2026-12-08: a phone healed its whole vault at two opens in a row and the log could not say which copy lost).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReplicaSides {
+    pub gen_a: Option<u64>,
+    pub gen_b: Option<u64>,
+    pub blocks_a: u64,
+    pub blocks_b: u64,
+    /// True when the first device won and was copied into the second.
+    pub a_into_b: bool,
+}
+
 /// A device's resolved layout: where its spine lives and where its tract begins.
 struct DeviceLayout {
     spine_base: u64,
@@ -1602,6 +1614,15 @@ pub fn verified_replicate<A: BlockDev, B: BlockDev>(
     b: &mut B,
     ring_log2: u8,
 ) -> Result<Replicated> {
+    verified_replicate_reporting(a, b, ring_log2).map(|(copied, _)| copied)
+}
+
+/// [`verified_replicate`], and what it found on each side when the two were not already converged (`None` on the converged fast path).
+pub fn verified_replicate_reporting<A: BlockDev, B: BlockDev>(
+    a: &mut A,
+    b: &mut B,
+    ring_log2: u8,
+) -> Result<(Replicated, Option<ReplicaSides>)> {
     let (la, gen_a, slot_a) = resolve_layout(a, ring_log2)?;
     let (lb, gen_b, slot_b) = resolve_layout(b, ring_log2)?;
 
@@ -1611,15 +1632,13 @@ pub fn verified_replicate<A: BlockDev, B: BlockDev>(
         a.read(la.spine_base + slot_a, &mut ha)?;
         b.read(lb.spine_base + slot_b, &mut hb)?;
         if ha == hb {
-            return Ok(Replicated::default());
+            return Ok((Replicated::default(), None));
         }
     }
 
-    if gen_a >= gen_b {
-        replicate_into(a, b, ring_log2)
-    } else {
-        replicate_into(b, a, ring_log2)
-    }
+    let sides = ReplicaSides { gen_a, gen_b, blocks_a: a.block_count(), blocks_b: b.block_count(), a_into_b: gen_a >= gen_b };
+    let copied = if sides.a_into_b { replicate_into(a, b, ring_log2)? } else { replicate_into(b, a, ring_log2)? };
+    Ok((copied, Some(sides)))
 }
 
 /// Highest valid generation in one spine residence (full N-read scan — cheaper and simpler than a solo bisect, and replication is rare).
