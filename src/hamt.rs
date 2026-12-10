@@ -1558,7 +1558,7 @@ fn expand_runs(runs: &[(u64, u64)], size: u64, tract_len: u64) -> Result<Vec<u64
 }
 
 /// Compress an in-order position list back to (start, count) runs.
-fn compress_runs(positions: &[u64]) -> Vec<(u64, u64)> {
+pub(crate) fn compress_runs(positions: &[u64]) -> Vec<(u64, u64)> {
     let mut runs: Vec<(u64, u64)> = Vec::new();
     for &p in positions {
         match runs.last_mut() {

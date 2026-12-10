@@ -47,6 +47,150 @@ pub struct SpineEntry {
     pub live: u64,
     /// Caller-clock timestamp (eagle oscillations); the engine never interprets it.
     pub eagle_time: i64,
+    /// Where the kernels lie ([`Kernels`]): nothing on a vault that stores none, and then the entry's bytes are what they were before the field existed.
+    pub kernels: Kernels,
+}
+
+/// Where one kernel lies, as a spine entry carries it: enough to read the kernel and check it with no index walk.
+/// The kernel is an ordinary value of the vault under [`kernel_key`] of its hash, stored as furrows (sealed blocks of the tract, each naming that key and its own index, the payloads in order being the kernel's bytes), and the reap moves those furrows like any others: each commit writes the runs as they then lie.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KernelPlace {
+    /// BLAKE3 of the kernel's bytes.
+    pub hash: [u8; 32],
+    /// The signature over it, the embedder's: one of VSF's signature types (ge, gm, gp, gd, gs, gf), carried and never interpreted here.
+    pub sig: VsfType,
+    /// The kernel's length in bytes.
+    pub size: u64,
+    /// The furrows in order, as (start, count) runs of tract positions (a device block is the tract's base plus the position).
+    pub runs: Vec<(u64, u64)>,
+}
+
+/// The kernels a spine entry places: the active one, whether it has proven itself, and the one before it.
+/// `before` is always a kernel that was proven while it was active: an active kernel that never proved itself is replaced, never kept (`Vault::activate_kernel`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Kernels {
+    pub active: Option<KernelPlace>,
+    /// The active kernel has run and said so (`Vault::prove_kernel`).
+    pub proven: bool,
+    pub before: Option<KernelPlace>,
+}
+
+/// Whether a boot has already tried the active kernel while it stands unproven.
+/// SEAM, NOT DESIGNED (the owner, 2026-12-10): where this mark lives on storage, who writes it and when it is cleared are not decided, and nothing in this crate reads or writes one. A boot path that has such a mark passes what it read to [`Kernels::to_start`]; one that has none passes `Untried` and starts an unproven kernel at every boot until it is proven or replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TryOnceMark {
+    Untried,
+    Tried,
+}
+
+impl Kernels {
+    /// Which kernel a boot should start, from this entry alone: the active one if it is proven or has not been tried yet; the one before it if the active one was tried and never proved itself; the active one again where there is none before it (the only kernel there is). None on a vault that places no kernel.
+    pub fn to_start(&self, mark: TryOnceMark) -> Option<&KernelPlace> {
+        match (&self.active, &self.before) {
+            (Some(_), Some(before)) if !self.proven && mark == TryOnceMark::Tried => Some(before),
+            (active, _) => active.as_ref(),
+        }
+    }
+
+    /// The fields the kernels add to a spine entry, in the order they are written; none for a vault with no kernel.
+    fn pairs(&self) -> Vec<(&'static str, VsfType)> {
+        let mut p = Vec::new();
+        let places = [(&self.active, ["khash", "ksig", "ksize", "ks", "kc"]), (&self.before, ["bhash", "bsig", "bsize", "bs", "bc"])];
+        for (place, [hash, sig, size, start, count]) in places {
+            let Some(k) = place else { continue };
+            p.push((hash, VsfType::hb(k.hash.to_vec())));
+            p.push((sig, k.sig.clone()));
+            p.push((size, VsfType::u(k.size as usize, false)));
+            for &(s, c) in &k.runs {
+                p.push((start, VsfType::u(s as usize, false)));
+                p.push((count, VsfType::u(c as usize, false)));
+            }
+        }
+        if self.active.is_some() && self.proven {
+            p.push(("kproven", VsfType::u0(true)));
+        }
+        p
+    }
+
+    /// The bytes the kernels' fields take in an entry: what the vault holds to the entry's room before a commit ([`KERNEL_ROOM`]).
+    pub fn encoded_len(&self) -> usize {
+        self.pairs().into_iter().map(|(name, value)| VsfType::d(vsf::Ascii::name(name)).flatten().len() + value.flatten().len()).sum()
+    }
+}
+
+/// The bytes of a spine entry the kernels' fields may take: the block less 1 << 9 for everything else.
+/// Everything else is at most the magic (4), the seal (35), the header's end (1), the schema (under 32), seven counts (a name of at most 8 bytes and a value of at most 10 each: 126), two hashes (a name and 35 bytes each: under 90) and the time (under 20): under 320 bytes.
+pub const KERNEL_ROOM: usize = BLOCK - (1 << 9);
+
+/// The vault key a kernel is stored under: derived from its hash, so a kernel is found from an entry's `hash` alone and the same kernel stored twice is one value.
+pub fn kernel_key(hash: &[u8; 32]) -> [u8; 32] {
+    blake3::derive_key("manifestus 2026-12-10 kernel", hash)
+}
+
+/// Read a kernel from its place alone, no index walk: each furrow of each run read from one device (`tract_base` is the tract's first device block: the root ring's pages on the migrating profile), held to its seal, to the kernel's key and to its index, and the whole to the place's size and hash.
+/// What a seed does with its own reader and no allocator: the same blocks, the same checks, in the same order.
+pub fn read_kernel_at<D: BlockDev>(dev: &mut D, tract_base: u64, place: &KernelPlace) -> Result<Vec<u8>> {
+    let key = kernel_key(&place.hash);
+    let mut out = Vec::new();
+    let mut buf = [ZERO_BLOCK];
+    let mut index = 0usize;
+    for &(start, count) in &place.runs {
+        for j in 0..count {
+            dev.read(tract_base + start + j, &mut buf[0])?;
+            crate::hamt::check_furrows(&buf, &key, index, &mut out)?;
+            index += 1;
+        }
+    }
+    if out.len() as u64 != place.size || blake3::hash(&out).as_bytes() != &place.hash {
+        return Err(Error::Seal);
+    }
+    Ok(out)
+}
+
+/// Whether a value is one of VSF's signature types: what a kernel's signature may be.
+pub fn is_signature(v: &VsfType) -> bool {
+    matches!(v, VsfType::ge(_) | VsfType::gm(_) | VsfType::gp(_) | VsfType::gd(_) | VsfType::gs(_) | VsfType::gf(_))
+}
+
+/// One kernel's fields as they come off a block, before they are held to each other.
+#[derive(Default)]
+struct PlaceFields {
+    hash: Option<[u8; 32]>,
+    sig: Option<VsfType>,
+    size: Option<u64>,
+    starts: Vec<u64>,
+    counts: Vec<u64>,
+}
+
+impl PlaceFields {
+    /// The place, or None where no field of it was written. A place with some fields and not others, runs that leave the tract, or a size its furrows cannot carry is refused: the block's seal is an unkeyed hash, so every field is untrusted input.
+    fn finish(self, tract_blocks: u64, what: &str) -> Result<Option<KernelPlace>> {
+        if self.hash.is_none() && self.sig.is_none() && self.size.is_none() && self.starts.is_empty() && self.counts.is_empty() {
+            return Ok(None);
+        }
+        let bad = |why: &str| Error::Corrupt(format!("{what} kernel: {why}"));
+        let (Some(hash), Some(sig), Some(size)) = (self.hash, self.sig, self.size) else {
+            return Err(bad("a hash, a signature or a size is missing"));
+        };
+        if self.starts.len() != self.counts.len() || self.starts.is_empty() {
+            return Err(bad("run starts and counts do not pair"));
+        }
+        // WHY/PROOF: a reader adds a run's start and count and reads those tract positions; a crafted run past the tract would be read from another part of the device (or wrap), and a total above the tract's length names blocks twice. Each check is the refusal of one such entry.
+        let mut total = 0u64;
+        for (&s, &c) in self.starts.iter().zip(&self.counts) {
+            let end = s.checked_add(c).ok_or_else(|| bad("a run past the end of numbers"))?;
+            if c == 0 || end > tract_blocks {
+                return Err(bad("a run of no blocks or past the tract"));
+            }
+            total = total.checked_add(c).filter(|&t| t <= tract_blocks).ok_or_else(|| bad("runs longer than the tract"))?;
+        }
+        // The size is what its furrows carry: each one full but the last.
+        let cap = crate::hamt::furrow_capacity() as u64;
+        if size == 0 || size.div_ceil(cap) != total {
+            return Err(bad("a size its furrows do not carry"));
+        }
+        Ok(Some(KernelPlace { hash, sig, size, runs: self.starts.into_iter().zip(self.counts).collect() }))
+    }
 }
 
 impl SpineEntry {
@@ -81,7 +225,7 @@ impl SpineEntry {
             ("live", VsfType::u(self.live as usize, false)),
             ("time", VsfType::e(EtType::e6(self.eagle_time))),
         ];
-        let pairs: Vec<(&str, VsfType)> = match self.reap {
+        let mut pairs: Vec<(&str, VsfType)> = match self.reap {
             Some(r) => {
                 let mut p = pairs;
                 p.push(("reap", VsfType::u(r as usize, false)));
@@ -89,6 +233,8 @@ impl SpineEntry {
             }
             None => pairs,
         };
+        // The kernels' place last, and nothing at all where there is none. The vault holds these fields to KERNEL_ROOM before it builds an entry, so the block has room for them.
+        pairs.extend(self.kernels.pairs());
         for (name, value) in pairs {
             put(VsfType::d(vsf::Ascii::name(name)).flatten(), &mut cursor);
             put(value.flatten(), &mut cursor);
@@ -139,6 +285,9 @@ impl SpineEntry {
         let mut live = None;
         let mut time = None;
         let mut reap = None;
+        let mut active = PlaceFields::default();
+        let mut before = PlaceFields::default();
+        let mut proven = false;
 
         // Named pairs until zero padding ('d' = 0x64; padding = 0x00). Unknown names are parsed-and-skipped — kernel-profile fields ride thru.
         while block.get(ptr) == Some(&b'd') {
@@ -157,11 +306,29 @@ impl SpineEntry {
                 ("reap", v) if as_u64(&v).is_some() => reap = as_u64(&v),
                 ("live", v) if as_u64(&v).is_some() => live = as_u64(&v),
                 ("time", VsfType::e(EtType::e6(t))) => time = Some(t),
+                ("khash", VsfType::hb(h)) => active.hash = Some(to32(&h)?),
+                ("bhash", VsfType::hb(h)) => before.hash = Some(to32(&h)?),
+                ("ksig", v) if is_signature(&v) => active.sig = Some(v),
+                ("bsig", v) if is_signature(&v) => before.sig = Some(v),
+                ("ksize", v) if as_u64(&v).is_some() => active.size = as_u64(&v),
+                ("bsize", v) if as_u64(&v).is_some() => before.size = as_u64(&v),
+                ("ks", v) if as_u64(&v).is_some() => active.starts.extend(as_u64(&v)),
+                ("kc", v) if as_u64(&v).is_some() => active.counts.extend(as_u64(&v)),
+                ("bs", v) if as_u64(&v).is_some() => before.starts.extend(as_u64(&v)),
+                ("bc", v) if as_u64(&v).is_some() => before.counts.extend(as_u64(&v)),
+                ("kproven", v) if as_u64(&v).is_some() => proven = as_u64(&v) == Some(1),
                 _ => {} // forward-compat: unknown field or unexpected type — skip
             }
         }
 
+        let tract_len = tract.ok_or_else(|| Error::Corrupt("missing tract".into()))?;
+        let active = active.finish(tract_len, "active")?;
+        let before = before.finish(tract_len, "earlier")?;
+        if active.is_none() && (before.is_some() || proven) {
+            return Err(Error::Corrupt("a kernel before, or a proof, of no active kernel".into()));
+        }
         let entry = Self {
+            kernels: Kernels { active, proven, before },
             gen: gen.ok_or_else(|| Error::Corrupt("missing gen".into()))?,
             prev_hash: prev.ok_or_else(|| Error::Corrupt("missing prev".into()))?,
             ring_log2: ring.ok_or_else(|| Error::Corrupt("missing ring".into()))?,
@@ -883,6 +1050,7 @@ mod tests {
             reap,
             live: 0,
             eagle_time: 1,
+            kernels: Kernels::default(),
         }
     }
 

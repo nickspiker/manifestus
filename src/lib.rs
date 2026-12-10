@@ -44,5 +44,5 @@ pub enum DeletePolicy {
     ZeroIsErase,
 }
 
-pub use ring::{any_sealed_block, append_root, block_is_sealed, classify, read_root, read_root_mirrored, zero_ring, zero_ring_at, Classified, Ring, RootEntry, RootGeometry, SpineEntry, FENCE_K, HOST_RING_LOG2};
+pub use ring::{any_sealed_block, append_root, block_is_sealed, classify, is_signature, kernel_key, read_kernel_at, KernelPlace, Kernels, TryOnceMark, KERNEL_ROOM, read_root, read_root_mirrored, zero_ring, zero_ring_at, Classified, Ring, RootEntry, RootGeometry, SpineEntry, FENCE_K, HOST_RING_LOG2};
 pub use error::{Error, Result};

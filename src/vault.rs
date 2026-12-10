@@ -11,7 +11,7 @@ use crate::block::{Block, BlockDev, ZERO_BLOCK};
 use crate::error::{Error, Result};
 use crate::hamt::{DanglingPointer, Delta, Hamt, StalePointer};
 use crate::mirror::Mirror;
-use crate::ring::{any_sealed_block, append_root, read_root, read_root_mirrored, zero_ring, Ring, RootEntry, RootGeometry, SpineEntry, FENCE_K};
+use crate::ring::{any_sealed_block, append_root, kernel_key, is_signature, KernelPlace, Kernels, TryOnceMark, KERNEL_ROOM, read_root, read_root_mirrored, zero_ring, Ring, RootEntry, RootGeometry, SpineEntry, FENCE_K};
 use crate::tract::{Liveness, Tract};
 // `Box` imported by name: without the `std` feature (ferros builds manifestus no_std) there is no prelude to bring it in — lazy open's `Settling` box broke the kernel build (2026-10-25).
 use alloc::{boxed::Box, format, vec::Vec};
@@ -307,6 +307,10 @@ pub struct Vault<A: BlockDev, B: BlockDev> {
     paying_stalled: bool,
     /// A lazy open's walk, still to finish ([`Vault::open_lazy`]); None once settled. Every write finishes it first.
     settling: Option<Box<Settling>>,
+    /// The kernels the next commit's entry is to place, where a call has changed them ([`Self::activate_kernel`], [`Self::prove_kernel`]); None between such calls, and a commit then carries the head's forward.
+    pending_kernels: Option<Kernels>,
+    /// The bytes of a spine entry the kernels' fields may take: [`KERNEL_ROOM`], less in a test of what happens when they do not fit.
+    kernel_room: usize,
 }
 
 /// The open's walk of the committed index, resumable: the pointers still to read and what the read ones gave.
@@ -382,6 +386,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             reap: Some(0),
             live: 0,
             eagle_time: now,
+            kernels: Kernels::default(),
         };
         ring.append(&entry)?;
         let tract = Tract {
@@ -403,6 +408,8 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             policy,
             pending_reap: None,
             paying_stalled: false,
+            pending_kernels: None,
+            kernel_room: KERNEL_ROOM,
             settling: None,
         })
     }
@@ -512,6 +519,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             reap: Some(0),
             live: 0,
             eagle_time: now,
+            kernels: Kernels::default(),
         };
         ring.append(&entry)?;
         Ok(Self {
@@ -524,6 +532,8 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             policy,
             pending_reap: None,
             paying_stalled: false,
+            pending_kernels: None,
+            kernel_room: KERNEL_ROOM,
             settling: None,
         })
     }
@@ -656,6 +666,8 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             policy,
             pending_reap: None,
             paying_stalled: false,
+            pending_kernels: None,
+            kernel_room: KERNEL_ROOM,
             settling,
         })
     }
@@ -1187,6 +1199,8 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     pub fn commit(&mut self, now: i64) -> Result<()> {
         // A lazy open's walk first: a write needs the live set (see open_lazy).
         self.settle()?;
+        // Where the kernels lie now, before the flush: a rewrite of one (see `kernels_for_commit`) is flushed with everything else.
+        let kernels = self.kernels_for_commit()?;
         let mut attempts = 0u64;
         let (root_hash, root_lba) = loop {
             let r = {
@@ -1226,8 +1240,10 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             reap: Some(self.tract.reap),
             live: self.live.len() as u64,
             eagle_time: now,
+            kernels,
         };
         self.ring.append(&entry)?;
+        self.pending_kernels = None;
 
         // Fence: the last K generations stay fully restorable.
         let fences = self.ring.recent_fences(FENCE_K)?;
@@ -1235,6 +1251,139 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
 
         // Migrating profile: the residences' upkeep, and the move when the residency is served.
         self.tend_residence(now)
+    }
+
+    /// The kernels the next entry places, each one's runs as its furrows lie now.
+    /// The reap moves a kernel's furrows like any value's, so the runs are read off the index afresh at every commit of a vault that places a kernel (two index walks; a vault that places none pays nothing).
+    /// Where the fields would not fit the entry (a kernel in very many runs: the reap split it window after window with other writes between), the kernel in the most runs is written again whole, which the plow lays down in one run, or a few where it meets the tract's end or a held run. A rewrite the tract has no room for fails the commit with the tract's own refusal (Fenced, TractFull), nothing written.
+    fn kernels_for_commit(&mut self) -> Result<Kernels> {
+        let mut k = match &self.pending_kernels {
+            Some(k) => k.clone(),
+            None => self.ring.head().map(|h| h.kernels.clone()).unwrap_or_default(),
+        };
+        if k.active.is_none() {
+            return Ok(k);
+        }
+        self.place_kernels(&mut k)?;
+        if k.encoded_len() > self.kernel_room {
+            let mut worst = k.active.as_ref().expect("checked above");
+            if let Some(b) = &k.before {
+                if b.runs.len() > worst.runs.len() {
+                    worst = b;
+                }
+            }
+            let key = kernel_key(&worst.hash);
+            let value = self.get(&key)?.ok_or_else(|| Error::Corrupt("a kernel the spine places is not in the vault".into()))?;
+            {
+                let Self { ring, tract, hamt, live, .. } = self;
+                hamt.put(ring.mirror(), tract, live, &key, &value)?;
+            }
+            self.place_kernels(&mut k)?;
+            if k.encoded_len() > self.kernel_room {
+                return Err(Error::Corrupt("the kernels' runs do not fit a spine entry, even written afresh".into()));
+            }
+        }
+        Ok(k)
+    }
+
+    fn place_kernels(&mut self, k: &mut Kernels) -> Result<()> {
+        for place in [k.active.as_mut(), k.before.as_mut()].into_iter().flatten() {
+            place.runs = self.kernel_runs(&place.hash, Some(place.size))?.1;
+        }
+        Ok(())
+    }
+
+    /// The size and the furrow runs of the kernel stored under `hash`, off the index.
+    fn kernel_runs(&mut self, hash: &[u8; 32], size_was: Option<u64>) -> Result<(u64, Vec<(u64, u64)>)> {
+        match self.locate(&kernel_key(hash))? {
+            crate::hamt::Located::Furrows { size, furrows } if size_was.is_none() || size_was == Some(size) => Ok((size, crate::hamt::compress_runs(&furrows))),
+            _ => Err(Error::Corrupt("no kernel is stored under this hash".into())),
+        }
+    }
+
+    /// Store a kernel: an ordinary value of the vault under [`kernel_key`] of its BLAKE3, which is returned. Durable on return, and nothing more: no spine entry places it until [`Self::activate_kernel`].
+    /// A kernel that fits one block is refused: a value that small lies inside its leaf, with no furrows for an entry to name.
+    pub fn store_kernel(&mut self, kernel: &[u8], now: i64) -> Result<[u8; 32]> {
+        if kernel.len() <= crate::hamt::lone_capacity() {
+            return Err(Error::Corrupt(format!("a kernel of {} bytes: one that fits a single block has no furrows to place", kernel.len())));
+        }
+        let hash = *blake3::hash(kernel).as_bytes();
+        self.put(&kernel_key(&hash), kernel, now)?;
+        Ok(hash)
+    }
+
+    /// Make the stored kernel of `hash` the active one, unproven, with `sig` its signature (one of VSF's signature types): durable on return, in one spine entry.
+    /// - The active kernel, if it has proven itself, becomes the one before, and the one that was before it is deleted from the vault by a second commit (a crash between the two leaves that kernel a value no entry places: space, never harm).
+    /// - An active kernel that never proved itself is not kept: it is the one deleted, and the proven one before it stays where it is. Two unproven kernels would leave a boot nothing known to work.
+    /// - Activating the kernel that is the one before swaps the two back; it was proven when it was active and stays so.
+    /// - Activating the active kernel changes nothing.
+    pub fn activate_kernel(&mut self, hash: &[u8; 32], sig: vsf::types::VsfType, now: i64) -> Result<()> {
+        if !is_signature(&sig) {
+            return Err(Error::Corrupt("a kernel's signature must be one of VSF's signature types".into()));
+        }
+        self.settle()?;
+        let old = self.kernels().cloned().unwrap_or_default();
+        if old.active.as_ref().is_some_and(|a| a.hash == *hash) {
+            return Ok(());
+        }
+        let mut reclaim = None;
+        let new = if let Some(b) = old.before.clone().filter(|b| b.hash == *hash) {
+            // Back to the one before: the active one takes its place if it proved itself, and goes if it never did.
+            if !old.proven {
+                reclaim = old.active.as_ref().map(|a| a.hash);
+            }
+            Kernels { active: Some(b), proven: true, before: old.active.filter(|_| old.proven) }
+        } else {
+            let (size, runs) = self.kernel_runs(hash, None)?;
+            let place = KernelPlace { hash: *hash, sig, size, runs };
+            if old.proven {
+                reclaim = old.before.as_ref().map(|b| b.hash);
+                Kernels { active: Some(place), proven: false, before: old.active }
+            } else {
+                reclaim = old.active.as_ref().map(|a| a.hash);
+                Kernels { active: Some(place), proven: false, before: old.before }
+            }
+        };
+        self.pending_kernels = Some(new);
+        if let Err(e) = self.commit(now) {
+            self.pending_kernels = None;
+            return Err(e);
+        }
+        // The kernel no entry places any more: deleted only now, so no committed entry ever names furrows a delete has touched.
+        if let Some(gone) = reclaim {
+            self.delete(&kernel_key(&gone), now)?;
+        }
+        Ok(())
+    }
+
+    /// Mark the active kernel proven: durable on return. Refused where there is no active kernel.
+    pub fn prove_kernel(&mut self, now: i64) -> Result<()> {
+        self.settle()?;
+        let mut k = self.kernels().cloned().unwrap_or_default();
+        if k.active.is_none() {
+            return Err(Error::Corrupt("no active kernel to mark proven".into()));
+        }
+        if k.proven {
+            return Ok(());
+        }
+        k.proven = true;
+        self.pending_kernels = Some(k);
+        self.commit(now).inspect_err(|_| self.pending_kernels = None)
+    }
+
+    /// The kernels the committed head places.
+    pub fn kernels(&self) -> Option<&Kernels> {
+        self.ring.head().map(|h| &h.kernels)
+    }
+
+    /// Which kernel a boot should start, from the committed head's entry alone ([`Kernels::to_start`]).
+    pub fn kernel_to_start(&self, mark: TryOnceMark) -> Option<&KernelPlace> {
+        self.kernels().and_then(|k| k.to_start(mark))
+    }
+
+    #[doc(hidden)]
+    pub fn set_kernel_room_for_tests(&mut self, room: usize) {
+        self.kernel_room = room;
     }
 
     /// The migrating profile's upkeep, run after every commit has landed: hand the residence before this one back to the tract once the fence no longer reaches it, reserve the next residence if none is reserved, and move the spine when its residency is served.
@@ -1507,6 +1656,8 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             reap: head.reap,
             live: self.live.len() as u64,
             eagle_time: now,
+            // The head's root, so the head's kernels where the head's root has them.
+            kernels: head.kernels.clone(),
         };
         self.ring.append(&entry)?;
         let fences = self.ring.recent_fences(FENCE_K)?;
