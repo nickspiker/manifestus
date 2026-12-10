@@ -4,7 +4,7 @@ mod common;
 
 use common::{MemDev, Power};
 use manifestus::{
-    kernel_key, read_kernel_at, DeletePolicy, Error, FileDev, Kernels, Mirror, Ring, RootGeometry, SpineEntry, TryOnceMark, Vault, HOST_RING_LOG2,
+    append_tried, kernel_key, read_kernel_at, read_root, read_root_mirrored, DeletePolicy, Error, FileDev, Kernels, Mirror, Ring, RootGeometry, SpineEntry, TryOnceMark, Vault, HOST_RING_LOG2,
 };
 use std::sync::Arc;
 use vsf::types::VsfType;
@@ -315,4 +315,117 @@ fn a_one_byte_kernel_alone() {
     v.activate_kernel(&h, sig(1), 2).unwrap();
     assert_eq!(seed_reads(&a, &b, TryOnceMark::Untried), Some(vec![0x5A]));
     assert_eq!(v.kernels().unwrap().active.as_ref().unwrap().runs.len(), 1);
+}
+
+/// The same two devices opened again, the session's writes landing on them (where `reopen` opens copies).
+fn again(a: &MemDev, b: &MemDev) -> Vault<MemDev, MemDev> {
+    Vault::open_migrating(Mirror::new(a.clone(), b.clone()), geo(), R_LOG2, 2, 2_000, DeletePolicy::UnlinkOnly).unwrap()
+}
+
+/// The try-once mark (the owner, 2026-12-10): a boot appends a root entry naming the unproven kernel it is about to start; read again, that kernel is tried and the one before is the one to start; a proof ends the question; a kernel activated again is to be tried again.
+#[test]
+fn the_try_once_mark_is_a_root_entry_and_chooses_the_kernel_before() {
+    let power = Power::on();
+    let (mut v, a, b) = mem(4096, &power);
+    let (k0, k1) = (kernel(0, 5), kernel(1, 7));
+    let h0 = v.store_kernel(&k0, 1).unwrap();
+    v.activate_kernel(&h0, sig(0), 2).unwrap();
+    v.prove_kernel(3).unwrap();
+    let h1 = v.store_kernel(&k1, 4).unwrap();
+    v.activate_kernel(&h1, sig(1), 5).unwrap();
+    assert_eq!(v.try_once_mark(), TryOnceMark::Untried);
+    assert_eq!(v.kernel_to_start(v.try_once_mark()).unwrap().hash, h1);
+    let before = v.root().unwrap().clone();
+    assert_eq!(before.tried, None);
+    drop(v);
+
+    // The boot: the mark recorded by the ring's own append, on both copies, everything else of the entry as it stood.
+    let marked = append_tried(&mut Mirror::new(a.clone(), b.clone()), geo(), &h1).unwrap();
+    assert_eq!(marked, manifestus::RootEntry { gen: before.gen + 1, prev_hash: before.body_hash(), tried: Some(h1), ..before.clone() });
+    assert_eq!(read_root(&mut a.rebooted(), geo()).unwrap().unwrap(), marked);
+    assert_eq!(read_root(&mut b.rebooted(), geo()).unwrap().unwrap(), marked);
+    assert_eq!(manifestus::RootEntry::decode(&marked.encode()).unwrap(), marked);
+
+    // The next boot, and the engine opened after it: the active kernel was tried and never proved itself, so the one before starts.
+    let mut v = again(&a, &b);
+    assert_eq!(v.root().unwrap(), &marked);
+    assert_eq!(v.try_once_mark(), TryOnceMark::Tried);
+    assert_eq!(v.kernel_to_start(v.try_once_mark()).unwrap().hash, h0);
+    assert_eq!(seed_reads(&a, &b, v.try_once_mark()), Some(k0.clone()));
+
+    // The mark is carried by every later root entry: the spine moves (two rotations a residence here) and the trial is not forgotten.
+    let gen0 = v.root().unwrap().gen;
+    let mut i = 0u64;
+    while v.root().unwrap().at == marked.at {
+        v.put(&key(i), &[i as u8; 100], 6).unwrap();
+        i += 1;
+    }
+    assert!(v.root().unwrap().gen > gen0 && v.root().unwrap().tried == Some(h1));
+    assert_eq!(v.try_once_mark(), TryOnceMark::Tried);
+    drop(v);
+    let mut v = again(&a, &b);
+    assert_eq!(v.try_once_mark(), TryOnceMark::Tried);
+
+    // Activating the tried kernel again drops the mark by one root entry and changes nothing in the spine: it is to be tried again.
+    let (root_gen, spine_gen) = (v.root().unwrap().gen, v.generation());
+    v.activate_kernel(&h1, sig(1), 7).unwrap();
+    assert_eq!((v.root().unwrap().gen, v.root().unwrap().tried, v.generation()), (root_gen + 1, None, spine_gen));
+    assert_eq!(v.try_once_mark(), TryOnceMark::Untried);
+    assert_eq!(v.kernel_to_start(v.try_once_mark()).unwrap().hash, h1);
+    drop(v);
+    assert_eq!(again(&a, &b).try_once_mark(), TryOnceMark::Untried);
+
+    // Tried again, then proven: the mark still names it and no longer matters.
+    append_tried(&mut Mirror::new(a.clone(), b.clone()), geo(), &h1).unwrap();
+    let mut v = again(&a, &b);
+    assert_eq!(v.kernel_to_start(v.try_once_mark()).unwrap().hash, h0);
+    v.prove_kernel(8).unwrap();
+    assert_eq!(v.kernel_to_start(v.try_once_mark()).unwrap().hash, h1);
+
+    // A third kernel made active: the mark names another kernel, and this one is untried.
+    let k2 = kernel(2, 3);
+    let h2 = v.store_kernel(&k2, 9).unwrap();
+    v.activate_kernel(&h2, sig(2), 10).unwrap();
+    assert_eq!(v.root().unwrap().tried, Some(h1));
+    assert_eq!(v.try_once_mark(), TryOnceMark::Untried);
+    assert_eq!(v.kernel_to_start(v.try_once_mark()).unwrap().hash, h2);
+}
+
+/// The power cut at every block write of the mark's append, the write in flight dropped or torn: each copy alone and the two together still find a root entry, the mark's or the one before it, the vault opens either way, and no cut leaves a mark that names anything but the kernel tried.
+#[test]
+fn a_power_cut_in_the_marks_append_leaves_the_mark_or_the_entry_before() {
+    let on = Power::on();
+    let (mut v, a0, b0) = mem(4096, &on);
+    let h0 = v.store_kernel(&kernel(0, 5), 1).unwrap();
+    v.activate_kernel(&h0, sig(0), 2).unwrap();
+    v.prove_kernel(3).unwrap();
+    let h1 = v.store_kernel(&kernel(1, 7), 4).unwrap();
+    v.activate_kernel(&h1, sig(1), 5).unwrap();
+    let before = v.root().unwrap().clone();
+    drop(v);
+    let budget = 1 << 20;
+    let power = Power::on();
+    power.cut_after(budget, false);
+    append_tried(&mut Mirror::new(a0.forked(&power), b0.forked(&power)), geo(), &h1).unwrap();
+    let writes = power.used(budget);
+    assert!(writes >= 4, "an erase and a write on each copy");
+    for tear in [false, true] {
+        for cut in 0..writes {
+            let power = Power::on();
+            let (a, b) = (a0.forked(&power), b0.forked(&power));
+            power.cut_after(cut, tear);
+            let done = append_tried(&mut Mirror::new(a.clone(), b.clone()), geo(), &h1);
+            assert!(power.is_cut());
+            for found in [read_root(&mut a.rebooted(), geo()).unwrap().unwrap(), read_root(&mut b.rebooted(), geo()).unwrap().unwrap(), read_root_mirrored(&mut Mirror::new(a.rebooted(), b.rebooted()), geo()).unwrap().unwrap()] {
+                assert!(found == before || (found.gen == before.gen + 1 && found.tried == Some(h1)), "tear {tear} cut {cut}: found {found:?}");
+            }
+            // An append that returned is found on the first copy.
+            if done.is_ok() {
+                assert_eq!(read_root(&mut a.rebooted(), geo()).unwrap().unwrap().tried, Some(h1), "tear {tear} cut {cut}");
+            }
+            let v = reopen(&a, &b);
+            let expect = if v.root().unwrap().tried == Some(h1) { h0 } else { h1 };
+            assert_eq!(v.kernel_to_start(v.try_once_mark()).unwrap().hash, expect, "tear {tear} cut {cut}");
+        }
+    }
 }

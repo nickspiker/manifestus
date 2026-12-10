@@ -75,8 +75,9 @@ pub struct Kernels {
     pub before: Option<KernelPlace>,
 }
 
-/// Whether a boot has already tried the active kernel while it stands unproven.
-/// SEAM, NOT DESIGNED (the owner, 2026-12-10): where this mark lives on storage, who writes it and when it is cleared are not decided, and nothing in this crate reads or writes one. A boot path that has such a mark passes what it read to [`Kernels::to_start`]; one that has none passes `Untried` and starts an unproven kernel at every boot until it is proven or replaced.
+/// Whether a boot has already tried the active kernel while it stands unproven: the try-once mark (the owner, 2026-12-10: "add the try once mark").
+/// On the migrating profile the mark is a field of the newest root entry ([`RootEntry::tried`]): before a boot starts an unproven kernel it appends a root entry naming that kernel's hash ([`append_tried`]), and a boot that finds the active kernel unproven and named there starts the one before ([`Kernels::to_start`]). [`Vault::try_once_mark`](crate::Vault::try_once_mark) reads it.
+/// The host profile has no root ring and no mark: a boot path there passes `Untried`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TryOnceMark {
     Untried,
@@ -826,6 +827,10 @@ pub struct RootEntry {
     /// Rotations per residence before migrating.
     pub residency: u64,
     pub eagle_time: i64,
+    /// The try-once mark: the BLAKE3 of the kernel a boot was about to start while that kernel stood unproven ([`append_tried`]). None where no boot has recorded one.
+    /// It says something only while it names the active kernel and that kernel is unproven ([`TryOnceMark`]); naming any other kernel it is history. Every later root entry carries it forward as it stands, so a move of the spine does not forget a trial, and [`Vault::activate_kernel`](crate::Vault::activate_kernel) of the kernel it names drops it (the kernel is to be tried again).
+    /// Written only when present, as `next` is: an entry with none has the bytes it had before the field existed.
+    pub tried: Option<[u8; 32]>,
 }
 
 impl RootEntry {
@@ -857,7 +862,9 @@ impl RootEntry {
         ];
         // `next` is written only when a residence is reserved: no reserved number stands for "none".
         let next = self.next.map(|n| ("next", VsfType::u(n as usize, false)));
-        for (name, value) in pairs.into_iter().chain(next) {
+        // `tried` last, and likewise only when present: a boot path with no allocator makes the entry that carries it from the newest entry's own bytes, every other pair in the order it found them, and this one at the end (ferros crates/seedcore).
+        let tried = self.tried.map(|h| ("tried", VsfType::hb(h.to_vec())));
+        for (name, value) in pairs.into_iter().chain(next).chain(tried) {
             put(VsfType::d(vsf::Ascii::name(name)).flatten(), &mut cursor);
             put(value.flatten(), &mut cursor);
         }
@@ -900,6 +907,7 @@ impl RootEntry {
         let mut next = None;
         let mut stay = None;
         let mut time = None;
+        let mut tried = None;
         while block.get(ptr) == Some(&b'd') {
             let VsfType::d(name) = parse(block, &mut ptr).map_err(decode_err)? else {
                 return Err(Error::Corrupt("expected field name".into()));
@@ -908,6 +916,7 @@ impl RootEntry {
             match (name.as_str(), value) {
                 ("gen", v) if as_u64(&v).is_some() => gen = as_u64(&v),
                 ("prev", VsfType::hp(h)) => prev = Some(to32(&h)?),
+                ("tried", VsfType::hb(h)) => tried = Some(to32(&h)?),
                 ("erase", v) if as_u64(&v).is_some() => erase = as_u64(&v),
                 ("blocks", v) if as_u64(&v).is_some() => blocks = as_u64(&v),
                 ("ring", v) if as_u64(&v).is_some() => ring = as_u64(&v),
@@ -938,6 +947,7 @@ impl RootEntry {
             next,
             residency: stay.ok_or_else(|| Error::Corrupt("root: missing stay".into()))?,
             eagle_time: time.ok_or_else(|| Error::Corrupt("root: missing time".into()))?,
+            tried,
         })
     }
 
@@ -1034,6 +1044,18 @@ pub fn append_root<A: BlockDev, B: BlockDev>(
         }
         entry.gen += 1;
     }
+}
+
+/// Record the try-once mark: append a root entry that is the newest one again, naming `kernel` as tried ([`RootEntry::tried`]). What a boot does before it starts an unproven kernel, by the ring's own append ([`append_root`]: both copies, each verified, the entry before it intact at every step).
+/// Everything else of the newest entry is carried as it stands, its time too (a boot may have no clock): only the generation, the chain hash and the mark change.
+/// Returns the entry written. Refused where the device has no root entry.
+pub fn append_tried<A: BlockDev, B: BlockDev>(mirror: &mut Mirror<A, B>, geometry: RootGeometry, kernel: &[u8; 32]) -> Result<RootEntry> {
+    let Some(newest) = read_root_mirrored(mirror, geometry)? else {
+        return Err(Error::Corrupt("no root entry to record a trial after".into()));
+    };
+    let mut marked = RootEntry { gen: newest.gen + 1, prev_hash: newest.body_hash(), tried: Some(*kernel), ..newest };
+    append_root(mirror, geometry, &mut marked)?;
+    Ok(marked)
 }
 
 #[cfg(test)]
@@ -1135,7 +1157,7 @@ mod tests {
     #[test]
     fn the_hand_sealed_blocks_are_the_encoders_blocks() {
         assert_eq!(spine_block(8), entry(1 << 10, 12, Some(4)).encode());
-        let root = RootEntry { gen: 0, prev_hash: [0; 32], geometry: RootGeometry::new(0, 1).unwrap(), ring_log2: 8, at: 2, was: 2, since: 0, next: None, residency: 2, eagle_time: 1 };
+        let root = RootEntry { gen: 0, prev_hash: [0; 32], geometry: RootGeometry::new(0, 1).unwrap(), ring_log2: 8, at: 2, was: 2, since: 0, next: None, residency: 2, eagle_time: 1, tried: None };
         assert_eq!(root_block(0, 1, 8), root.encode());
         assert_eq!(RootEntry::decode(&root_block(0, 1, 8)).unwrap(), root);
     }

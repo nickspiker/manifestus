@@ -508,6 +508,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             since: 0,
             residency,
             eagle_time: now,
+            tried: None,
         };
         append_root(&mut mirror, geometry, &mut root)?;
         let mut ring = Ring::open_residence(mirror, ring_log2, tract_base, geometry.block_pages_log2(), 0, None)?;
@@ -1330,12 +1331,19 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     /// - The active kernel, if it has proven itself, becomes the one before, and the one that was before it is deleted from the vault by a second commit (a crash between the two leaves that kernel a value no entry places: space, never harm).
     /// - An active kernel that never proved itself is not kept: it is the one deleted, and the proven one before it stays where it is. Two unproven kernels would leave a boot nothing known to work.
     /// - Activating the kernel that is the one before swaps the two back; it was proven when it was active and stays so.
-    /// - Activating the active kernel changes nothing.
+    /// - Activating the active kernel changes nothing in the spine.
+    /// - A try-once mark naming `hash` ([`RootEntry::tried`]) is dropped in every case above, the last too: activating a kernel a boot tried and gave up on is how it is tried again.
     pub fn activate_kernel(&mut self, hash: &[u8; 32], sig: vsf::types::VsfType, now: i64) -> Result<()> {
         if !is_signature(&sig) {
             return Err(Error::Corrupt("a kernel's signature must be one of VSF's signature types".into()));
         }
         self.settle()?;
+        // A kernel being activated is to be tried: a try-once mark that names it, left by a boot that tried these same bytes before, is dropped first, by one root entry. A crash after it and before the commit below leaves no mark and the kernels as they were.
+        if let Some(root) = self.root.clone().filter(|r| r.tried == Some(*hash)) {
+            let mut clear = RootEntry { gen: root.gen + 1, prev_hash: root.body_hash(), tried: None, eagle_time: now, ..root.clone() };
+            append_root(self.ring.mirror(), root.geometry, &mut clear)?;
+            self.root = Some(clear);
+        }
         let old = self.kernels().cloned().unwrap_or_default();
         if old.active.as_ref().is_some_and(|a| a.hash == *hash) {
             return Ok(());
@@ -1393,6 +1401,16 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     /// Which kernel a boot should start, from the committed head's entry alone ([`Kernels::to_start`]).
     pub fn kernel_to_start(&self, mark: TryOnceMark) -> Option<&KernelPlace> {
         self.kernels().and_then(|k| k.to_start(mark))
+    }
+
+    /// The try-once mark as a boot reads it: `Tried` where the newest root entry names the active kernel ([`RootEntry::tried`]). `Untried` on the host profile, which has no root ring, and where there is no active kernel.
+    /// It matters only while the active kernel is unproven; [`Kernels::to_start`] never asks it otherwise.
+    pub fn try_once_mark(&self) -> TryOnceMark {
+        let active = self.kernels().and_then(|k| k.active.as_ref()).map(|a| a.hash);
+        match (active, self.root.as_ref().and_then(|r| r.tried)) {
+            (Some(a), Some(t)) if a == t => TryOnceMark::Tried,
+            _ => TryOnceMark::Untried,
+        }
     }
 
     #[doc(hidden)]
@@ -1465,6 +1483,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             since: head_gen + 1,
             residency: root.residency,
             eagle_time: now,
+            tried: root.tried,
         };
         append_root(self.ring.mirror(), root.geometry, &mut root)?;
         self.ring.arrive(to);

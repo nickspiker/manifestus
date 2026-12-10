@@ -17,6 +17,7 @@ fn entry(gen: u64, prev: [u8; 32], geometry: RootGeometry) -> RootEntry {
         next: (gen % 3 != 0).then_some(2_000 + gen * 16),
         residency: 2,
         eagle_time: 5_000 + gen as i64,
+        tried: None,
     }
 }
 
