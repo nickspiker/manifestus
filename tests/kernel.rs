@@ -95,7 +95,7 @@ fn a_decoded_place_is_held_to_the_tract_and_its_size() {
 fn store_activate_prove_and_the_boot_choice() {
     let power = Power::on();
     let (mut v, a, b) = mem(4096, &power);
-    assert!(matches!(v.store_kernel(&[7u8; 100], 1), Err(Error::Corrupt(_))), "a kernel that fits one block");
+    assert!(matches!(v.store_kernel(&[], 1), Err(Error::Corrupt(_))), "a kernel of no bytes");
     assert!(matches!(v.prove_kernel(1), Err(Error::Corrupt(_))), "nothing to prove");
     assert!(matches!(v.activate_kernel(&[9; 32], sig(0), 1), Err(Error::Corrupt(_))), "nothing stored under the hash");
     assert_eq!(seed_reads(&a, &b, TryOnceMark::Untried), None);
@@ -265,4 +265,54 @@ fn the_host_profile_places_a_kernel() {
     assert_eq!(read_kernel_at(&mut dev, base, &place).unwrap(), k0);
     drop(dev);
     assert_eq!(open(FileDev::open(&pa).unwrap(), FileDev::open(&pb).unwrap()).kernels().unwrap().active.as_ref(), Some(&place));
+}
+
+/// A kernel of one furrow is stored as a furrow and placed like any other: a byte, one furrow's capacity exactly, and a byte past it (two furrows).
+#[test]
+fn a_kernel_of_one_furrow_is_stored_and_placed() {
+    let cap = manifestus::hamt::furrow_capacity();
+    for (n, (len, furrows)) in [(1usize, 1u64), (cap, 1), (cap + 1, 2)].into_iter().enumerate() {
+        let power = Power::on();
+        let (mut v, a, b) = mem(4096, &power);
+        // A proven kernel of the ordinary kind first, so the small one is also read as "the one before" and as the active one.
+        let big = kernel(9, 3);
+        let hb = v.store_kernel(&big, 1).unwrap();
+        v.activate_kernel(&hb, sig(9), 2).unwrap();
+        v.prove_kernel(3).unwrap();
+        let small: Vec<u8> = kernel(n as u8, 2)[..len].to_vec();
+        let h = v.store_kernel(&small, 4).unwrap();
+        assert_eq!(h, *blake3::hash(&small).as_bytes());
+        assert_eq!(v.get(&kernel_key(&h)).unwrap(), Some(small.clone()), "{len} bytes read back as a value");
+        v.activate_kernel(&h, sig(n as u8), 5).unwrap();
+        let place = v.kernels().unwrap().active.clone().unwrap();
+        assert_eq!((place.size, place.runs.iter().map(|r| r.1).sum::<u64>()), (len as u64, furrows), "{len} bytes");
+        assert_eq!(seed_reads(&a, &b, TryOnceMark::Untried), Some(small.clone()), "{len} bytes");
+        assert_eq!(seed_reads(&a, &b, TryOnceMark::Tried), Some(big.clone()));
+        // Proven, the next activation makes it the one before: it is still placed and read.
+        v.prove_kernel(6).unwrap();
+        let h2 = v.store_kernel(&kernel(7, 4), 7).unwrap();
+        v.activate_kernel(&h2, sig(7), 8).unwrap();
+        assert_eq!(seed_reads(&a, &b, TryOnceMark::Tried), Some(small.clone()), "{len} bytes as the one before");
+        // The same bytes stored again are the same value, still furrows; and the entry and the value outlive a reopen and other writes.
+        assert_eq!(v.store_kernel(&small, 9).unwrap(), h);
+        for i in 0..40u64 {
+            v.put(&key(i), &vec![i as u8; 3000], 10 + i as i64).unwrap();
+        }
+        drop(v);
+        let mut v = reopen(&a, &b);
+        assert_eq!(v.kernels().unwrap().before.as_ref().unwrap().hash, h);
+        assert_eq!(v.get(&kernel_key(&h)).unwrap(), Some(small.clone()));
+        assert_eq!(seed_reads(&a, &b, TryOnceMark::Tried), Some(small), "{len} bytes after a reopen");
+    }
+}
+
+/// A one-furrow kernel as the only kernel of a fresh vault, on the host profile as well.
+#[test]
+fn a_one_byte_kernel_alone() {
+    let power = Power::on();
+    let (mut v, a, b) = mem(4096, &power);
+    let h = v.store_kernel(&[0x5A], 1).unwrap();
+    v.activate_kernel(&h, sig(1), 2).unwrap();
+    assert_eq!(seed_reads(&a, &b, TryOnceMark::Untried), Some(vec![0x5A]));
+    assert_eq!(v.kernels().unwrap().active.as_ref().unwrap().runs.len(), 1);
 }

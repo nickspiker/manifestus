@@ -309,6 +309,8 @@ pub struct Vault<A: BlockDev, B: BlockDev> {
     settling: Option<Box<Settling>>,
     /// The kernels the next commit's entry is to place, where a call has changed them ([`Self::activate_kernel`], [`Self::prove_kernel`]); None between such calls, and a commit then carries the head's forward.
     pending_kernels: Option<Kernels>,
+    /// Set for the length of [`Self::store_kernel`]'s put: the value goes down as furrows whatever its size (`Hamt::put_furrows`).
+    furrows_always: bool,
     /// The bytes of a spine entry the kernels' fields may take: [`KERNEL_ROOM`], less in a test of what happens when they do not fit.
     kernel_room: usize,
 }
@@ -409,6 +411,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             pending_reap: None,
             paying_stalled: false,
             pending_kernels: None,
+            furrows_always: false,
             kernel_room: KERNEL_ROOM,
             settling: None,
         })
@@ -533,6 +536,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             pending_reap: None,
             paying_stalled: false,
             pending_kernels: None,
+            furrows_always: false,
             kernel_room: KERNEL_ROOM,
             settling: None,
         })
@@ -667,6 +671,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             pending_reap: None,
             paying_stalled: false,
             pending_kernels: None,
+            furrows_always: false,
             kernel_room: KERNEL_ROOM,
             settling,
         })
@@ -836,8 +841,12 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         // Bound: cleaning advances the reap every iteration, so a full lap of windows plus the fence ladder is guaranteed to terminate.
         for _ in 0..(FENCE_K + 3 + (self.tract.len / self.reap_window()) + 8) {
             let attempt = {
-                let Self { ring, tract, hamt, live, .. } = self;
-                hamt.put(ring.mirror(), tract, live, key, value)
+                let Self { ring, tract, hamt, live, furrows_always, .. } = self;
+                if *furrows_always {
+                    hamt.put_furrows(ring.mirror(), tract, live, key, value)
+                } else {
+                    hamt.put(ring.mirror(), tract, live, key, value)
+                }
             };
             match attempt {
                 Ok(()) => return Ok(()),                Err(Error::Fenced(_)) => {
@@ -1276,7 +1285,8 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             let value = self.get(&key)?.ok_or_else(|| Error::Corrupt("a kernel the spine places is not in the vault".into()))?;
             {
                 let Self { ring, tract, hamt, live, .. } = self;
-                hamt.put(ring.mirror(), tract, live, &key, &value)?;
+                // As furrows whatever its size: a kernel of one furrow written as a lone leaf would have no run to place.
+                hamt.put_furrows(ring.mirror(), tract, live, &key, &value)?;
             }
             self.place_kernels(&mut k)?;
             if k.encoded_len() > self.kernel_room {
@@ -1302,13 +1312,17 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     }
 
     /// Store a kernel: an ordinary value of the vault under [`kernel_key`] of its BLAKE3, which is returned. Durable on return, and nothing more: no spine entry places it until [`Self::activate_kernel`].
-    /// A kernel that fits one block is refused: a value that small lies inside its leaf, with no furrows for an entry to name.
+    /// Always as furrows, whatever its size: a spine entry places a kernel by its furrow runs, and a value small enough to lie inside its leaf would have none, so a kernel of a single furrow is laid down as one furrow and an extent leaf like any larger one.
+    /// A kernel of no bytes is refused: there is nothing to start.
     pub fn store_kernel(&mut self, kernel: &[u8], now: i64) -> Result<[u8; 32]> {
-        if kernel.len() <= crate::hamt::lone_capacity() {
-            return Err(Error::Corrupt(format!("a kernel of {} bytes: one that fits a single block has no furrows to place", kernel.len())));
+        if kernel.is_empty() {
+            return Err(Error::Corrupt("a kernel of no bytes".into()));
         }
         let hash = *blake3::hash(kernel).as_bytes();
-        self.put(&kernel_key(&hash), kernel, now)?;
+        self.furrows_always = true;
+        let stored = self.put(&kernel_key(&hash), kernel, now);
+        self.furrows_always = false;
+        stored?;
         Ok(hash)
     }
 

@@ -388,9 +388,38 @@ impl Hamt {
         key: &[u8; 32],
         value: &[u8],
     ) -> Result<()> {
+        self.put_rolled_back(mirror, tract, live, key, value, false)
+    }
+
+    /// [`Self::put`] with the value laid down as furrows and an extent leaf whatever its size, where a value that fits a lone leaf would otherwise lie inside it.
+    /// For a kernel: a spine entry places it by its furrow runs, so that a boot reads it with no index walk, and a lone leaf has none to name.
+    /// The value must not be empty: no furrows would carry it.
+    pub fn put_furrows<A: BlockDev, B: BlockDev>(
+        &mut self,
+        mirror: &mut Mirror<A, B>,
+        tract: &mut Tract,
+        live: &dyn Liveness,
+        key: &[u8; 32],
+        value: &[u8],
+    ) -> Result<()> {
+        if value.is_empty() {
+            return Err(Error::Corrupt("a value of no bytes has no furrows".into()));
+        }
+        self.put_rolled_back(mirror, tract, live, key, value, true)
+    }
+
+    fn put_rolled_back<A: BlockDev, B: BlockDev>(
+        &mut self,
+        mirror: &mut Mirror<A, B>,
+        tract: &mut Tract,
+        live: &dyn Liveness,
+        key: &[u8; 32],
+        value: &[u8],
+        furrows_always: bool,
+    ) -> Result<()> {
         let added_mark = self.delta.added.len();
         let removed_mark = self.delta.removed.len();
-        let r = self.put_inner(mirror, tract, live, key, value);
+        let r = self.put_inner(mirror, tract, live, key, value, furrows_always);
         if r.is_err() {
             self.delta.added.truncate(added_mark);
             self.delta.removed.truncate(removed_mark);
@@ -405,16 +434,18 @@ impl Hamt {
         live: &dyn Liveness,
         key: &[u8; 32],
         value: &[u8],
+        furrows_always: bool,
     ) -> Result<()> {
-        let lone_max = lone_capacity();
+        // A lone leaf where the value fits one, unless the caller asked for furrows whatever the size ([`Self::put_furrows`]).
+        let lone = value.len() <= lone_capacity() && !furrows_always;
         // On devices of a fixed size, the value's blocks (a lone leaf, or its furrows and leaf) leave the reserve clean (`Tract::put_reserve`): refused as full before a byte is staged, so the ladder reaps or grows, and a vault that stays full says TractFull with its deletes still possible. The reserve pays for the index path each delete rewrites (and the spine's commit), which no full vault could land otherwise. A device that grows (a host file) keeps none: growing is its answer.
         if mirror.max_blocks() != u64::MAX && !tract.reserve_waived {
-            let need = if value.len() <= lone_max { 1 } else { value.len().div_ceil(furrow_capacity()) as u64 + 1 };
+            let need = if lone { 1 } else { value.len().div_ceil(furrow_capacity()) as u64 + 1 };
             if need + tract.put_reserve() > tract.clean_blocks() {
                 return Err(Error::TractFull);
             }
         }
-        let (leaf_lba, leaf_hash) = if value.len() <= lone_max {
+        let (leaf_lba, leaf_hash) = if lone {
             let leaf = encode_lone(key, value);
             let lba = tract.append(mirror, live, core::slice::from_ref(&leaf))?[0];
             let hash = sealed_hp(&leaf).unwrap();

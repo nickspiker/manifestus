@@ -298,7 +298,7 @@ impl SpineEntry {
             match (name.as_str(), value) {
                 ("gen", v) if as_u64(&v).is_some() => gen = as_u64(&v),
                 ("prev", VsfType::hp(h)) => prev = Some(to32(&h)?),
-                ("ring", v) if as_u64(&v).is_some() => ring = as_u64(&v).map(|x| x as u8),
+                ("ring", v) if as_u64(&v).is_some() => ring = as_u64(&v),
                 ("tract", v) if as_u64(&v).is_some() => tract = as_u64(&v),
                 ("hamt", VsfType::hp(h)) => hamt = Some(to32(&h)?),
                 ("hamtat", v) if as_u64(&v).is_some() => hamtat = as_u64(&v),
@@ -321,6 +321,11 @@ impl SpineEntry {
             }
         }
 
+        // WHY/PROOF: the exponent is read off the block, whose seal is an unkeyed hash, and is narrowed to a u8 and shifted by; held to its range here on the wide value, before the narrowing, a crafted 2^8 + 8 is refused where it would otherwise pass as 8, and one above 32 would shift past the type.
+        let ring = ring.ok_or_else(|| Error::Corrupt("missing ring".into()))?;
+        if ring == 0 || ring > 32 {
+            return Err(Error::Corrupt(format!("insane ring exponent {ring}")));
+        }
         let tract_len = tract.ok_or_else(|| Error::Corrupt("missing tract".into()))?;
         let active = active.finish(tract_len, "active")?;
         let before = before.finish(tract_len, "earlier")?;
@@ -331,7 +336,7 @@ impl SpineEntry {
             kernels: Kernels { active, proven, before },
             gen: gen.ok_or_else(|| Error::Corrupt("missing gen".into()))?,
             prev_hash: prev.ok_or_else(|| Error::Corrupt("missing prev".into()))?,
-            ring_log2: ring.ok_or_else(|| Error::Corrupt("missing ring".into()))?,
+            ring_log2: ring as u8,
             tract_blocks: tract.ok_or_else(|| Error::Corrupt("missing tract".into()))?,
             hamt_hash: hamt.ok_or_else(|| Error::Corrupt("missing hamt".into()))?,
             hamt_lba: hamtat.ok_or_else(|| Error::Corrupt("missing hamtat".into()))?,
@@ -340,9 +345,6 @@ impl SpineEntry {
             live: live.ok_or_else(|| Error::Corrupt("missing live".into()))?,
             eagle_time: time.ok_or_else(|| Error::Corrupt("missing time".into()))?,
         };
-        if entry.ring_log2 == 0 || entry.ring_log2 > 32 {
-            return Err(Error::Corrupt(format!("insane ring exponent {}", entry.ring_log2)));
-        }
         // WHY/PROOF: the geometry fields are read off the block and its seal is an unkeyed hash, so a crafted entry passes classification; a tract of zero blocks divides by zero in `plow % len` (derive_reap, Tract::position) at open.
         if entry.tract_blocks == 0 {
             return Err(Error::Corrupt("tract of zero blocks".into()));
@@ -1070,5 +1072,106 @@ mod tests {
         // The classifier agrees: the block is Corrupt, not Valid, at its own slot.
         let block = entry(0, 0, Some(0)).encode();
         assert!(matches!(classify(&block, 3, Some(8)), Classified::Corrupt));
+    }
+
+    /// A sealed block of `schema` with `pairs` as its fields, laid out as the two encoders lay theirs: for the values a typed entry cannot hold (an exponent above a u8).
+    fn sealed(schema: &'static str, pairs: Vec<(&str, VsfType)>) -> Block {
+        let mut buf = ZERO_BLOCK;
+        buf[..4].copy_from_slice(&MAGIC);
+        let hp_len = VsfType::hp(vec![0u8; 32]).flatten().len();
+        buf[4 + hp_len] = b'>';
+        let body_start = 4 + hp_len + 1;
+        let mut cursor = body_start;
+        let mut bytes = VsfType::d(vsf::Ascii::lit(schema)).flatten();
+        for (name, value) in pairs {
+            bytes.extend(VsfType::d(vsf::Ascii::name(name)).flatten());
+            bytes.extend(value.flatten());
+        }
+        buf[cursor..cursor + bytes.len()].copy_from_slice(&bytes);
+        cursor += bytes.len();
+        assert!(cursor < BLOCK);
+        let hp = VsfType::hp(blake3::hash(&buf[body_start..]).as_bytes().to_vec()).flatten();
+        buf[4..4 + hp_len].copy_from_slice(&hp);
+        buf
+    }
+
+    fn spine_block(ring: usize) -> Block {
+        sealed(
+            SCHEMA,
+            vec![
+                ("gen", VsfType::u(3, false)),
+                ("prev", VsfType::hp(vec![1u8; 32])),
+                ("ring", VsfType::u(ring, false)),
+                ("tract", VsfType::u(1 << 10, false)),
+                ("hamt", VsfType::hp(vec![2u8; 32])),
+                ("hamtat", VsfType::u(0, false)),
+                ("plow", VsfType::u(12, false)),
+                ("live", VsfType::u(0, false)),
+                ("time", VsfType::e(EtType::e6(1))),
+                ("reap", VsfType::u(4, false)),
+            ],
+        )
+    }
+
+    fn root_block(erase: usize, blocks: usize, ring: usize) -> Block {
+        sealed(
+            SCHEMA_ROOT,
+            vec![
+                ("gen", VsfType::u(0, false)),
+                ("prev", VsfType::hp(vec![0u8; 32])),
+                ("erase", VsfType::u(erase, false)),
+                ("blocks", VsfType::u(blocks, false)),
+                ("ring", VsfType::u(ring, false)),
+                ("at", VsfType::u(2, false)),
+                ("was", VsfType::u(2, false)),
+                ("since", VsfType::u(0, false)),
+                ("stay", VsfType::u(2, false)),
+                ("time", VsfType::e(EtType::e6(1))),
+            ],
+        )
+    }
+
+    /// The helper writes what the encoders write: a block it makes with an entry's own values is that entry's block, so the refusals below are of the one field changed and nothing else.
+    #[test]
+    fn the_hand_sealed_blocks_are_the_encoders_blocks() {
+        assert_eq!(spine_block(8), entry(1 << 10, 12, Some(4)).encode());
+        let root = RootEntry { gen: 0, prev_hash: [0; 32], geometry: RootGeometry::new(0, 1).unwrap(), ring_log2: 8, at: 2, was: 2, since: 0, next: None, residency: 2, eagle_time: 1 };
+        assert_eq!(root_block(0, 1, 8), root.encode());
+        assert_eq!(RootEntry::decode(&root_block(0, 1, 8)).unwrap(), root);
+    }
+
+    /// A spine entry's ring exponent is held to its range before it is narrowed: 2^8 + 8 is not 8.
+    #[test]
+    fn a_spine_ring_exponent_past_a_byte_is_refused() {
+        assert_eq!(SpineEntry::decode(&spine_block(8)).unwrap().ring_log2, 8);
+        for ring in [0, 33, 255, 256, 256 + 8, (1 << 16) + 8, (1usize << 32) + 8] {
+            assert!(matches!(SpineEntry::decode(&spine_block(ring)), Err(Error::Corrupt(_))), "ring {ring}");
+            assert!(matches!(classify(&spine_block(ring), 3, None), Classified::Corrupt), "ring {ring} classified");
+        }
+    }
+
+    /// The root entry's erase block exponent, wide.
+    #[test]
+    fn a_root_erase_exponent_past_a_byte_is_refused() {
+        for erase in [33, 256, 256 + 1, (1usize << 32) + 1] {
+            assert!(matches!(RootEntry::decode(&root_block(erase, 1, 8)), Err(Error::Corrupt(_))), "erase {erase}");
+        }
+        assert!(RootEntry::decode(&root_block(1, 1, 8)).is_ok());
+    }
+
+    /// The root entry's block count exponent, wide; a ring of one erase block is refused too.
+    #[test]
+    fn a_root_blocks_exponent_past_a_byte_is_refused() {
+        for blocks in [0, 33, 256 + 1, (1usize << 32) + 1] {
+            assert!(matches!(RootEntry::decode(&root_block(0, blocks, 8)), Err(Error::Corrupt(_))), "blocks {blocks}");
+        }
+    }
+
+    /// The root entry's spine ring exponent, wide.
+    #[test]
+    fn a_root_ring_exponent_past_a_byte_is_refused() {
+        for ring in [0, 33, 256 + 8, (1usize << 32) + 8] {
+            assert!(matches!(RootEntry::decode(&root_block(0, 1, ring)), Err(Error::Corrupt(_))), "ring {ring}");
+        }
     }
 }
