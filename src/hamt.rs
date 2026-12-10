@@ -11,8 +11,9 @@ use crate::error::{Error, Result};
 use crate::mirror::Mirror;
 use crate::ring::MAGIC;
 use crate::tract::{sealed_hp, Liveness, Reloc, Tract};
+use crate::extent::Extent;
 use vsf::decoding::parse::parse;
-use vsf::types::VsfType;
+use vsf::types::{EtType, VsfType};
 
 pub const SCHEMA_NODE: &str = "manifestus.hamt";
 pub const SCHEMA_LONE: &str = "manifestus.lone";
@@ -20,6 +21,8 @@ pub const SCHEMA_EXTENT: &str = "manifestus.extent";
 /// Legacy per-lba leaf format — decoded for migration, never written. The reap rewrites such values into extent form the first time it touches one of their blocks.
 pub const SCHEMA_DIRECT: &str = "manifestus.direct";
 pub const SCHEMA_FURROW: &str = "manifestus.furrow";
+/// A tract extent's leaf ([`RawExtent`]): one run of the tract whose blocks are raw (no seal of their own), with the name, the owner tag, the time and, once sealed, the content's length and BLAKE3.
+pub const SCHEMA_RAW: &str = "manifestus.raw";
 
 use alloc::{format, vec, vec::Vec};
 use hashbrown::HashMap;
@@ -43,6 +46,19 @@ fn chunk(key: &[u8; 32], depth: u8) -> u8 {
 pub struct Delta {
     pub added: Vec<(u64, [u8; 32])>,
     pub removed: Vec<(u64, [u8; 32])>,
+}
+
+/// A tract extent as its leaf records it ([`SCHEMA_RAW`]): a run of the tract a large writer reserved, whose blocks are raw.
+/// The run is held (`Tract::held`): the plow steps over it and the reap leaves it, so the leaf names it for as long as the extent stands and for a while after ([`Self::gone`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawExtent {
+    /// The leaf's key in the index: the extent's name while it stands, a key of the tombstone's own once it is removed.
+    pub key: [u8; 32],
+    /// `first` is a tract position.
+    pub extent: Extent,
+    /// Set once the extent is removed (or, for the tail a seal gave back, cut off): the generation the removal was written for.
+    /// The run stays held until the rollback fence no longer covers a generation that still had the extent (`Vault::extent_tend`), exactly as a retired reap window stays unwritable; only then is the leaf deleted and the run ordinary tract space.
+    pub gone: Option<u64>,
 }
 
 /// A pointer the tree walk has still to read: its target's position and hash, the route to it, its depth.
@@ -99,11 +115,28 @@ fn route_with_chunk(mut base: [u8; 32], depth: u8, slot: u8) -> [u8; 32] {
 /// A bitset rather than a map or a sorted list: its size is fixed by the tract's geometry (one bit a block, 1/32768 of the device), a mark is O(1), and a linear scan over the reached list would be quadratic in the index.
 pub struct Visited {
     bits: Vec<u64>,
+    /// The tract extents the walk has met, each one's run marked reached: what the vault holds its table and the tract's held runs from.
+    pub extents: Vec<RawExtent>,
 }
 
 impl Visited {
     pub fn new(tract_len: u64) -> Self {
-        Self { bits: alloc::vec![0; (tract_len as usize).div_ceil(1 << 6)] }
+        Self { bits: alloc::vec![0; (tract_len as usize).div_ceil(1 << 6)], extents: Vec::new() }
+    }
+
+    /// A tract extent met by the walk: every block of its run marked reached, and the extent recorded.
+    /// A block of the run already reached (an index block, a furrow, another extent's) is Corrupt, and the marks this call made are taken back.
+    fn reach_extent(&mut self, x: &RawExtent) -> Result<()> {
+        for i in 0..x.extent.blocks {
+            if let Err(e) = self.reach(x.extent.first + i) {
+                for j in 0..i {
+                    self.unreach(x.extent.first + j);
+                }
+                return Err(e);
+            }
+        }
+        self.extents.push(*x);
+        Ok(())
     }
 
     /// Mark `lba` reached; Corrupt when it already was.
@@ -170,6 +203,8 @@ enum TractDoc {
     /// Legacy per-lba leaf. Read-only; rewritten as Extent by the reap.
     Direct { key: [u8; 32], size: u64, furrows: Vec<u64> },
     Furrow { key: [u8; 32], index: u64, payload: Vec<u8> },
+    /// A tract extent's leaf: its runs name raw blocks.
+    Raw(RawExtent),
 }
 
 pub struct Hamt {
@@ -285,6 +320,9 @@ impl Hamt {
                         TractDoc::Furrow { .. } => {
                             return Err(Error::Corrupt("furrow reached via index walk".into()));
                         }
+                        TractDoc::Raw(x) => {
+                            return if &x.key == key { Err(raw_not_a_value()) } else { Ok(Located::Absent) };
+                        }
                     }
                 }
             }
@@ -375,6 +413,11 @@ impl Hamt {
                     }
                     Some(TractDoc::Furrow { .. }) => {
                         return Err(Error::Corrupt("furrow reached via index walk".into()));
+                    }
+                    Some(TractDoc::Raw(x)) => {
+                        if x.key == keys[i] {
+                            return Err(raw_not_a_value());
+                        }
                     }
                 }
             }
@@ -536,6 +579,9 @@ impl Hamt {
                         // Key collision on the path so far: split — push internals until the chunks diverge.
                         Ok(self.split(depth, (k, Child::Committed { hash, lba }), (*key, leaf)))
                     }
+                    // A tract extent under the key: never overwritten by a put (its blocks are held or live by the vault's table, which a put knows nothing of); `raw_put` replaces one extent's leaf by another's before it comes here.
+                    TractDoc::Raw(x) if &x.key == key => Err(raw_not_a_value()),
+                    TractDoc::Raw(x) => Ok(self.split(depth, (x.key, Child::Committed { hash, lba }), (*key, leaf))),
                     TractDoc::Furrow { .. } => Err(Error::Corrupt("furrow in index position".into())),
                 }
             }
@@ -575,6 +621,10 @@ impl Hamt {
         let Some((lba, hash)) = self.find_leaf(mirror, tract, key)? else {
             return Ok(false);
         };
+        // A tract extent is removed by the vault's own call, which frees its blocks; a delete of its key is refused.
+        if let Some(TractDoc::Raw(_)) = read_doc(mirror, tract, lba, &hash)? {
+            return Err(raw_not_a_value());
+        }
         self.remove_leaf_blocks(mirror, tract, lba, &hash)?;
         // ZeroIsErase only (see crate::DeletePolicy — a true erase solely on engine-owned NAND where erased == zero): everywhere else the zero-write erases nothing (CoW snapshots + vendor FTLs keep the bytes), frees nothing (the unlink + reap below is the reclamation), and costs a full-value write of wear. UnlinkOnly's crash window is BENIGNLY different: a crash before the retiring commit leaves the old head pointing at INTACT blocks — the value simply survives, re-deletable — instead of the legal zeroed-leaf state.
         if policy == crate::DeletePolicy::ZeroIsErase {
@@ -691,7 +741,8 @@ impl Hamt {
                         }
                         TractDoc::Lone { key: k, .. }
                         | TractDoc::Direct { key: k, .. }
-                        | TractDoc::Extent { key: k, .. } => {
+                        | TractDoc::Extent { key: k, .. }
+                        | TractDoc::Raw(RawExtent { key: k, .. }) => {
                             return Ok(if &k == key { Some((lba, hash)) } else { None });
                         }
                         TractDoc::Furrow { .. } => return Err(Error::Corrupt("furrow in index position".into())),
@@ -731,6 +782,52 @@ impl Hamt {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    // ======================================================================== tract extents ==========================================================
+
+    /// The tract extent whose leaf lies under `key`, with the leaf's hash; None when the key holds nothing, Corrupt when it holds a value.
+    pub fn raw_get<A: BlockDev, B: BlockDev>(&mut self, mirror: &mut Mirror<A, B>, tract: &Tract, key: &[u8; 32]) -> Result<Option<(RawExtent, [u8; 32])>> {
+        let Some((lba, hash)) = self.find_leaf(mirror, tract, key)? else {
+            return Ok(None);
+        };
+        match read_doc(mirror, tract, lba, &hash)? {
+            None => Ok(None),
+            Some(TractDoc::Raw(x)) => Ok(Some((x, hash))),
+            Some(_) => Err(Error::Corrupt("the key names a value, not a tract extent".into())),
+        }
+    }
+
+    /// Unlink the tract extent's leaf under `key` (the leaf alone: the run's blocks are the vault's to hold or let go) and return what it recorded, with the leaf's hash.
+    pub fn raw_take<A: BlockDev, B: BlockDev>(&mut self, mirror: &mut Mirror<A, B>, tract: &Tract, key: &[u8; 32]) -> Result<Option<(RawExtent, [u8; 32])>> {
+        let Some((lba, hash)) = self.find_leaf(mirror, tract, key)? else {
+            return Ok(None);
+        };
+        match read_doc(mirror, tract, lba, &hash)? {
+            None => Ok(None),
+            Some(TractDoc::Raw(x)) => {
+                self.delta.removed.push((lba, hash));
+                self.prune(mirror, tract, key, (hash, lba))?;
+                Ok(Some((x, hash)))
+            }
+            Some(_) => Err(Error::Corrupt("the key names a value, not a tract extent".into())),
+        }
+    }
+
+    /// Write `x`'s leaf at the plow and thread it into the index under `x.key`, which must hold nothing (a caller replacing a leaf takes the old one first, [`Self::raw_take`]).
+    /// A refused append leaves nothing behind.
+    pub fn raw_put<A: BlockDev, B: BlockDev>(&mut self, mirror: &mut Mirror<A, B>, tract: &mut Tract, live: &dyn Liveness, x: &RawExtent) -> Result<()> {
+        if self.find_leaf(mirror, tract, &x.key)?.is_some() {
+            return Err(Error::Corrupt("a tract extent's leaf written under a key already held".into()));
+        }
+        let leaf = encode_raw(x);
+        let lba = tract.append(mirror, live, core::slice::from_ref(&leaf))?[0];
+        let hash = sealed_hp(&leaf).unwrap();
+        let root = self.root.clone();
+        let new_root = self.insert_child(mirror, tract, root, 0, &x.key, Child::Committed { hash, lba })?;
+        self.root = Some(new_root);
+        self.delta.added.push((lba, hash));
         Ok(())
     }
 
@@ -921,10 +1018,23 @@ impl Hamt {
         referenced: &mut Vec<u64>,
         stale: &mut Vec<StalePointer>,
     ) -> Result<()> {
-        let mut todo = self.walk_start();
         let mut visited = Visited::new(tract.len);
+        self.walk_tree_collect_with(mirror, tract, &mut visited, out, referenced, stale)
+    }
+
+    /// [`Self::walk_tree_collect`] into the caller's [`Visited`], which then holds the tract extents the walk met.
+    pub fn walk_tree_collect_with<A: BlockDev, B: BlockDev>(
+        &mut self,
+        mirror: &mut Mirror<A, B>,
+        tract: &Tract,
+        visited: &mut Visited,
+        out: &mut Vec<(u64, [u8; 32])>,
+        referenced: &mut Vec<u64>,
+        stale: &mut Vec<StalePointer>,
+    ) -> Result<()> {
+        let mut todo = self.walk_start();
         while !todo.is_empty() {
-            Self::walk_tree_step(mirror, tract, &mut todo, &mut visited, out, referenced, stale)?;
+            Self::walk_tree_step(mirror, tract, &mut todo, visited, out, referenced, stale)?;
         }
         Ok(())
     }
@@ -958,7 +1068,7 @@ impl Hamt {
         }
         // A step that refuses leaves the walk exactly as it was before the step: the pointers back on the list, the step's finds and its marks taken back.
         // WHY: a refusal (a torn block, a block reached twice) is the open's refusal, and a caller may ask again (`Vault::settle` runs before every write). Until 2026-12-10 a refused step had already taken its pointers off the list, so the next call walked on without them and settled on a live set that lacked whatever lay under them: the vault then took writes, and the reap would have treated those values' blocks as dead.
-        let marks = (todo.len(), out.len(), referenced.len(), stale.len());
+        let marks = (todo.len(), out.len(), referenced.len(), stale.len(), visited.extents.len());
         // The position the item being processed has marked reached and not yet recorded in `out` or `stale`.
         let mut pending: Option<u64> = None;
         let mut step = || -> Result<()> {
@@ -993,12 +1103,19 @@ impl Hamt {
                             referenced.push(pos);
                         }
                     }
+                    // A tract extent: its run reached (so nothing else in the tree may name a block of it) and reported for the vault to hold; its blocks are not live blocks and are never read here.
+                    TractDoc::Raw(x) => visited.reach_extent(&x)?,
                     _ => {}
                 }
             }
             Ok(())
         };
         if let Err(e) = step() {
+            for x in visited.extents.split_off(marks.4) {
+                for i in 0..x.extent.blocks {
+                    visited.unreach(x.extent.first + i);
+                }
+            }
             for lba in out[marks.1..].iter().map(|o| o.0).chain(referenced[marks.2..].iter().copied()).chain(stale[marks.3..].iter().map(|s| s.lba)).chain(pending) {
                 visited.unreach(lba);
             }
@@ -1021,17 +1138,18 @@ impl Hamt {
         live: &mut crate::vault::LiveSet,
         stale: &mut Vec<StalePointer>,
         dangling: &mut Vec<DanglingPointer>,
-    ) -> Result<()> {
+    ) -> Result<Vec<RawExtent>> {
         let root = self.root.clone();
         let mut out = Vec::with_capacity(REPAIR_DRAIN);
+        let mut visited = Visited::new(tract.len);
         if let Some(Child::Committed { hash, lba }) = root {
-            let mut visited = Visited::new(tract.len);
             self.walk_child_repair(mirror, tract, lba, &hash, [0u8; 32], 0, &mut visited, &mut out, live, stale, dangling)?;
         }
         for (lba, hp) in out.drain(..) {
             live.insert(lba, hp);
         }
-        Ok(())
+        // The sound tract extents the walk met.
+        Ok(visited.extents)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1097,6 +1215,12 @@ impl Hamt {
                 }
             }
             TractDoc::Lone { .. } => out.push((lba, *hash)),
+            // A tract extent whose run meets a block the tree already holds is dangling, as a value whose furrow another leaf claims is.
+            TractDoc::Raw(x) => match visited.reach_extent(&x) {
+                Ok(()) => out.push((lba, *hash)),
+                Err(Error::Corrupt(reason)) => dangling.push(DanglingPointer { route, hash: *hash, lba, key: Some(x.key), reason }),
+                Err(e) => return Err(e),
+            },
             TractDoc::Direct { key, furrows, .. } => {
                 self.repair_check_furrows(mirror, tract, lba, hash, route, &key, &furrows, visited, out, dangling)?;
             }
@@ -1201,8 +1325,15 @@ impl Hamt {
         let mut m = start;
         while m < start + w {
             let pos0 = m % tract.len;
-            // WHY the mins: a read is the window's rest, at most REAP_CHUNK blocks (the buffer's size), and never past the tract's end, where the window goes on from position 0 (Tract::read_run takes no wrap).
-            let n = ((start + w - m) as usize).min(REAP_CHUNK).min((tract.len - pos0) as usize);
+            // Held runs are passed over unread: a spine residence, or a tract extent, whose blocks are raw (never classified by what they hold: a writer's bytes could be made to look like anything) and can be many times the window.
+            // WHY the min: the held run may end past the window, and the window's end is where this pass stops.
+            if let Some(&(s, hn)) = tract.held.iter().find(|&&(s, hn)| pos0 >= s && pos0 - s < hn) {
+                m += (s + hn - pos0).min(start + w - m);
+                continue;
+            }
+            // WHY the mins: a read is the window's rest, at most REAP_CHUNK blocks (the buffer's size), never past the tract's end, where the window goes on from position 0 (Tract::read_run takes no wrap), and never into the next held run, which the pass above steps over.
+            let to_held = tract.held.iter().filter(|&&(s, _)| s > pos0).map(|&(s, _)| s - pos0).min().unwrap_or(u64::MAX);
+            let n = ((start + w - m).min(to_held) as usize).min(REAP_CHUNK).min((tract.len - pos0) as usize);
             run.clear();
             run.resize(n, ZERO_BLOCK);
             tract.read_run(mirror, pos0, &mut run)?;
@@ -1217,7 +1348,8 @@ impl Hamt {
                         lones.push((pos, hp));
                         true
                     }
-                    TractDoc::Direct { .. } | TractDoc::Extent { .. } => {
+                    // A tract extent's leaf moves as any leaf does; the run it names is held and stays where it is.
+                    TractDoc::Direct { .. } | TractDoc::Extent { .. } | TractDoc::Raw(_) => {
                         leaves.push((pos, hp));
                         true
                     }
@@ -1327,7 +1459,18 @@ impl Hamt {
             }
         }
 
-        tract.reap = start + w;
+        // A held run lying right at the window's end is passed with it, unread and at no cost: it holds nothing live, and left to the windows it would be a commit for every window's worth of it (an extent can be most of the tract).
+        // It ends: each pass moves the end past one held run, and the end stops at the plow.
+        let mut end = start + w;
+        while end < tract.plow {
+            let pos = end % tract.len;
+            let Some(&(s, hn)) = tract.held.iter().find(|&&(s, hn)| pos >= s && pos - s < hn) else {
+                break;
+            };
+            // WHY the min: the reap never passes the plow, and a held run the plow has yet to step over ends past it.
+            end += (s + hn - pos).min(tract.plow - end);
+        }
+        tract.reap = end;
         Ok(())
     }
 
@@ -1352,7 +1495,8 @@ impl Hamt {
             match decode_doc(&buf)? {
                 TractDoc::Lone { key, .. }
                 | TractDoc::Direct { key, .. }
-                | TractDoc::Extent { key, .. } => {
+                | TractDoc::Extent { key, .. }
+                | TractDoc::Raw(RawExtent { key, .. }) => {
                     let root = self.root.clone();
                     let new_root =
                         self.repoint(mirror, tract, root, 0, &key, u8::MAX, (r.hp, r.from), (r.hp, r.to))?;
@@ -1572,6 +1716,32 @@ fn encode_extent(key: &[u8; 32], size: u64, runs: &[(u64, u64)]) -> Result<Block
     Ok(buf)
 }
 
+/// A tract extent's leaf: one block whatever the extent's size (one run).
+fn encode_raw(x: &RawExtent) -> Block {
+    let (mut buf, mut cursor) = begin_block(SCHEMA_RAW);
+    let e = &x.extent;
+    put_field(&mut buf, &mut cursor, "key", VsfType::hp(x.key.to_vec()));
+    put_field(&mut buf, &mut cursor, "name", VsfType::hb(e.name.to_vec()));
+    put_field(&mut buf, &mut cursor, "owner", VsfType::hb(e.owner.to_vec()));
+    put_field(&mut buf, &mut cursor, "s", VsfType::u(e.first as usize, false));
+    put_field(&mut buf, &mut cursor, "c", VsfType::u(e.blocks as usize, false));
+    put_field(&mut buf, &mut cursor, "size", VsfType::u(e.bytes as usize, false));
+    if e.sealed {
+        put_field(&mut buf, &mut cursor, "sum", VsfType::hb(e.hash.to_vec()));
+    }
+    put_field(&mut buf, &mut cursor, "time", VsfType::e(EtType::e6(e.at)));
+    if let Some(g) = x.gone {
+        put_field(&mut buf, &mut cursor, "gone", VsfType::u(g as usize, false));
+    }
+    seal_block(&mut buf, body_start());
+    buf
+}
+
+/// What refuses the values' calls on a key that holds a tract extent: an extent is read, written and removed by the vault's extent calls, which know its run.
+fn raw_not_a_value() -> Error {
+    Error::Corrupt("the key names a tract extent, not a value".into())
+}
+
 /// The furrows one extent's runs name, counted without expanding them: every run checked against the tract's geometry, the total against the tract's length.
 /// A run that passes lies inside the tract and the total is at most the tract's length, so expanding it is bounded by the device.
 fn check_runs(runs: &[(u64, u64)], tract_len: u64) -> Result<u64> {
@@ -1719,6 +1889,11 @@ fn doc_of(buf: &Block, lba: u64, expected: &[u8; 32], tract_len: u64) -> Result<
             _ => None,
         }),
         TractDoc::Direct { furrows, .. } => furrows.iter().copied().find(|f| *f >= tract_len),
+        // WHY/PROOF: a tract extent's run is two fields of a block sealed by an unkeyed hash, and the walk marks every block of it (`Visited::reach_extent`), the vault holds it and reads and writes inside it; a run of no blocks, or one reaching past the tract, would index past the walk's bitset or address another region. The subtraction forms no sum that can wrap.
+        TractDoc::Raw(x) => {
+            let e = &x.extent;
+            (e.blocks == 0 || e.first >= tract_len || e.blocks > tract_len - e.first).then_some(e.first)
+        }
         _ => None,
     };
     if let Some(p) = past {
@@ -1749,6 +1924,11 @@ fn decode_doc(block: &Block) -> Result<TractDoc> {
     let mut furrows: Vec<u64> = Vec::new();
     let mut run_starts: Vec<u64> = Vec::new();
     let mut run_counts: Vec<u64> = Vec::new();
+    let mut ext_name: Option<[u8; 32]> = None;
+    let mut owner: Option<[u8; 32]> = None;
+    let mut sum: Option<[u8; 32]> = None;
+    let mut time: Option<i64> = None;
+    let mut gone: Option<u64> = None;
 
     while block.get(ptr) == Some(&b'd') {
         let VsfType::d(name) = parse(block, &mut ptr).map_err(|e| Error::Corrupt(format!("{e:?}")))? else {
@@ -1768,6 +1948,11 @@ fn decode_doc(block: &Block) -> Result<TractDoc> {
             ("f", ref u) if as_u64(u).is_some() => furrows.push(as_u64(u).unwrap()),
             ("s", ref u) if as_u64(u).is_some() => run_starts.push(as_u64(u).unwrap()),
             ("c", ref u) if as_u64(u).is_some() => run_counts.push(as_u64(u).unwrap()),
+            ("name", VsfType::hb(h)) => ext_name = Some(h.try_into().map_err(|_| Error::Corrupt("name len".into()))?),
+            ("owner", VsfType::hb(h)) => owner = Some(h.try_into().map_err(|_| Error::Corrupt("owner len".into()))?),
+            ("sum", VsfType::hb(h)) => sum = Some(h.try_into().map_err(|_| Error::Corrupt("sum len".into()))?),
+            ("time", VsfType::e(EtType::e6(t))) => time = Some(t),
+            ("gone", ref u) if as_u64(u).is_some() => gone = as_u64(u),
             _ => {}
         }
     }
@@ -1786,6 +1971,30 @@ fn decode_doc(block: &Block) -> Result<TractDoc> {
                 size: size.ok_or_else(|| Error::Corrupt("extent: missing size".into()))?,
                 runs: run_starts.into_iter().zip(run_counts).collect(),
             })
+        }
+        SCHEMA_RAW => {
+            if run_starts.len() != 1 || run_counts.len() != 1 {
+                return Err(Error::Corrupt("raw: a tract extent is one run".into()));
+            }
+            let bytes = size.ok_or_else(|| Error::Corrupt("raw: missing size".into()))?;
+            // WHY/PROOF: the length is a field of the block; one past what the run holds would have a reader ask for blocks beyond the extent, which lie in someone else's part of the tract. The division forms no product that can wrap.
+            if bytes.div_ceil(BLOCK as u64) > run_counts[0] {
+                return Err(Error::Corrupt("raw: a length past the extent's run".into()));
+            }
+            Ok(TractDoc::Raw(RawExtent {
+                key: key.ok_or_else(|| Error::Corrupt("raw: missing key".into()))?,
+                extent: Extent {
+                    name: ext_name.ok_or_else(|| Error::Corrupt("raw: missing name".into()))?,
+                    owner: owner.ok_or_else(|| Error::Corrupt("raw: missing owner".into()))?,
+                    first: run_starts[0],
+                    blocks: run_counts[0],
+                    bytes,
+                    hash: sum.unwrap_or([0; 32]),
+                    sealed: sum.is_some(),
+                    at: time.ok_or_else(|| Error::Corrupt("raw: missing time".into()))?,
+                },
+                gone,
+            }))
         }
         SCHEMA_DIRECT => Ok(TractDoc::Direct {
             key: key.ok_or_else(|| Error::Corrupt("direct: missing key".into()))?,
@@ -1972,6 +2181,58 @@ mod tests {
         let hash = plant(&mut m, 1, &leaf);
         let mut h = Hamt::from_root(hash, 1);
         assert!(corrupt(h.lookup(&mut m, &tract, &key)), "a 2^60 size behind one furrow");
+    }
+
+    fn raw(key: u8, first: u64, blocks: u64, bytes: u64) -> RawExtent {
+        RawExtent { key: [key; 32], extent: Extent { name: [key; 32], owner: [1; 32], first, blocks, bytes, hash: if bytes > 0 { [2; 32] } else { [0; 32] }, sealed: bytes > 0, at: 5 }, gone: None }
+    }
+
+    /// A tract extent's leaf is a block sealed by an unkeyed hash: its run is held to the tract, to its own length and to the rest of the tree before anything marks, holds or reads by it.
+    #[test]
+    fn crafted_tract_extents_are_refused() {
+        let walk = |leaves: &[RawExtent]| -> Result<Vec<RawExtent>> {
+            let (mut m, tract) = mem();
+            let children: Vec<(usize, [u8; 32], u64)> = leaves.iter().enumerate().map(|(i, x)| (i, plant(&mut m, 1 + i as u64, &encode_raw(x)), 1 + i as u64)).collect();
+            let root = node_block(0, &children);
+            let hash = plant(&mut m, 0, &root);
+            let mut h = Hamt::from_root(hash, 0);
+            let mut visited = Visited::new(tract.len);
+            let (mut live, mut referenced, mut stale) = (Vec::new(), Vec::new(), Vec::new());
+            h.walk_tree_collect_with(&mut m, &tract, &mut visited, &mut live, &mut referenced, &mut stale)?;
+            assert_eq!(live.len(), 1 + leaves.len(), "the root and every leaf are live blocks; no block of a run is");
+            assert!(referenced.is_empty());
+            Ok(visited.extents)
+        };
+        // Sound: two extents apart, one open, one sealed.
+        let sound = [raw(1, 10, 5, 0), raw(2, 15, 3, 3 * BLOCK as u64 - 1)];
+        assert_eq!(walk(&sound).unwrap(), sound.to_vec());
+        assert_eq!(decode_doc(&encode_raw(&RawExtent { gone: Some(9), ..sound[1] })).ok().and_then(|d| match d {
+            TractDoc::Raw(x) => x.gone,
+            _ => None,
+        }), Some(9));
+        assert!(corrupt(walk(&[raw(1, 10, 0, 0)])), "a run of no blocks");
+        assert!(corrupt(walk(&[raw(1, TRACT - 2, 4, 0)])), "a run reaching past the tract");
+        assert!(corrupt(walk(&[raw(1, u64::MAX - 1, 4, 0)])), "a start whose sum wraps");
+        assert!(corrupt(walk(&[raw(1, TRACT, 1, 0)])), "a start at the tract's end");
+        assert!(corrupt(walk(&[raw(1, 10, 2, 2 * BLOCK as u64 + 1)])), "a length past the run");
+        assert!(corrupt(walk(&[raw(1, 0, 4, 0)])), "a run over the index's own blocks");
+        assert!(corrupt(walk(&[raw(1, 10, 5, 0), raw(2, 14, 3, 0)])), "two extents sharing a block");
+
+        // The values' calls on an extent's key are refused; the extent's own call reads it.
+        let (mut m, tract) = mem();
+        let x = raw(7, 20, 4, 0);
+        let hash = plant(&mut m, 1, &encode_raw(&x));
+        let mut h = Hamt::from_root(hash, 1);
+        assert!(corrupt(h.lookup(&mut m, &tract, &[7u8; 32])));
+        assert!(corrupt(h.locate_many(&mut m, &tract, &[[7u8; 32]])));
+        let mut t = Tract { plow: 0, ..tract };
+        assert!(corrupt(h.delete(&mut m, &mut t, &[7u8; 32], crate::DeletePolicy::UnlinkOnly)));
+        assert!(corrupt(h.put(&mut m, &mut Tract { plow: 30, reap: 30, held: Vec::new(), ..t }, &crate::tract::NoLive, &[7u8; 32], b"v")));
+        assert_eq!(h.raw_get(&mut m, &t, &[7u8; 32]).unwrap().map(|(x, _)| x), Some(x));
+        assert_eq!(h.raw_get(&mut m, &t, &[8u8; 32]).unwrap(), None);
+        let mut keys = Vec::new();
+        h.walk_keys(&mut m, &t, &mut keys).unwrap();
+        assert!(keys.is_empty(), "an extent is no key of the vault's");
     }
 
     fn node_block(depth: u8, children: &[(usize, [u8; 32], u64)]) -> Block {

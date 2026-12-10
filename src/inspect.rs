@@ -23,6 +23,7 @@ const SCHEMA_LONE: &str = "manifestus.lone";
 const SCHEMA_DIRECT: &str = "manifestus.direct";
 const SCHEMA_EXTENT: &str = "manifestus.extent";
 const SCHEMA_FURROW: &str = "manifestus.furrow";
+const SCHEMA_RAW: &str = "manifestus.raw";
 
 /// Furrow payload capacity — computed the same way the engine computes it (block minus envelope), locally so the decoder stands alone.
 fn furrow_capacity() -> u64 {
@@ -94,6 +95,14 @@ pub enum TractBlock {
         key: [u8; 32],
         size: u64,
         runs: Vec<(u64, u64)>,
+    },
+    /// A tract extent's leaf: its key, the run of raw blocks it names as (start, count), the content's length, whether it is sealed, and the generation it was removed for when it is a tombstone. The run's blocks carry no seal and are not read here.
+    Raw {
+        key: [u8; 32],
+        run: (u64, u64),
+        size: u64,
+        sealed: bool,
+        gone: Option<u64>,
     },
     /// A committed pointer whose target block is all-zero: a fast-deleted leaf. Legal state (lookups return None); the pointer is stale, not corrupt, and the block is NOT live.
     Stale,
@@ -352,6 +361,8 @@ pub fn decode_tract(block: &Block) -> core::result::Result<([u8; 32], TractBlock
     let mut furrows: Vec<u64> = Vec::new();
     let mut run_starts: Vec<u64> = Vec::new();
     let mut run_counts: Vec<u64> = Vec::new();
+    let mut sealed = false;
+    let mut gone: Option<u64> = None;
 
     while block.get(ptr) == Some(&b'd') {
         let VsfType::d(name) = parse(block, &mut ptr).map_err(|e| format!("name: {e:?}"))? else {
@@ -391,6 +402,8 @@ pub fn decode_tract(block: &Block) -> core::result::Result<([u8; 32], TractBlock
                     run_counts.push(x);
                 }
             }
+            ("sum", VsfType::hb(_)) => sealed = true,
+            ("gone", ref u) => gone = as_u64(u).or(gone),
             _ => {}
         }
     }
@@ -400,6 +413,12 @@ pub fn decode_tract(block: &Block) -> core::result::Result<([u8; 32], TractBlock
             key: key.ok_or("lone: missing key")?,
             value_len: value_len.ok_or("lone: missing value")?,
         },
+        SCHEMA_RAW => {
+            if run_starts.len() != 1 || run_counts.len() != 1 {
+                return Err("raw: a tract extent is one run".to_string());
+            }
+            TractBlock::Raw { key: key.ok_or("raw: missing key")?, run: (run_starts[0], run_counts[0]), size: size.ok_or("raw: missing size")?, sealed, gone }
+        }
         SCHEMA_DIRECT => TractBlock::Direct {
             key: key.ok_or("direct: missing key")?,
             size: size.ok_or("direct: missing size")?,
@@ -562,7 +581,8 @@ fn walk_tree<D: BlockDev>(
                 }
                 TractBlock::Lone { key, .. }
                 | TractBlock::Direct { key, .. }
-                | TractBlock::Extent { key, .. } => {
+                | TractBlock::Extent { key, .. }
+                | TractBlock::Raw { key, .. } => {
                     *n_leaves += 1;
                     // Self-address: the leaf's key must route to here — every chunk 0..depth of the key matches the path taken.
                     let self_addr_ok = (0..depth).all(|d| chunk(key, d) == chunk(&path_route, d));
@@ -943,6 +963,14 @@ impl InspectReport {
                     TractBlock::Extent { key, size, runs } => {
                         let rs: Vec<String> = runs.iter().map(|(s, c)| format!("{s}+{c}")).collect();
                         format!("extent key {}  size {} ({}), runs [{}]", hex8(key), size, humanize(*size as usize), rs.join(", "))
+                    }
+                    TractBlock::Raw { key, run, size, sealed, gone } => {
+                        let state = match (gone, sealed) {
+                            (Some(g), _) => format!("removed for generation {g}"),
+                            (None, true) => "sealed".to_string(),
+                            (None, false) => "open".to_string(),
+                        };
+                        format!("raw   key {}  run {}+{}  size {} ({}), {state}", hex8(key), run.0, run.1, size, humanize(*size as usize))
                     }
                     TractBlock::Stale => "stale (fast-deleted target)".to_string(),
                     TractBlock::Furrow { index, payload_len, .. } => {

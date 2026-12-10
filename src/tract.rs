@@ -78,7 +78,8 @@ pub struct Tract {
     /// Whether the put reserve is waived (`Vault::with_reserve_waived`): while a removal writes its index and lists, which the reserve is there for (ferros's Pro, 2026-11-23: the hold's remove deleted a still's body and then could not rewrite the page its card was on).
     pub reserve_waived: bool,
     /// Runs of the tract the plow never writes and the reap never moves, as (first position, blocks): the spine's residences on the migrating profile (the one it lives in, the one before while the rollback fence still covers entries there, the one reserved ahead; RING.md "Migrating Rings", the owner 2026-12-10: residences come from the tract's own clean space, no band).
-    /// None wraps the tract's end and no two overlap (the vault reserves them so). Empty on the host profile, where everything below reduces to what it was.
+    /// And the tract extents' runs, on either profile (`Vault::extent_reserve`: a large writer's raw blocks, held for as long as the extent's leaf stands and until the fence lets a removed one go).
+    /// None wraps the tract's end and no two overlap (the vault reserves them so). Empty on a host-profile vault with no extents, where everything below reduces to what it was.
     /// A held block is in no live set, so the reap's classification passes over it as it passes over garbage; the plow steps over it where an append meets it ([`Self::append_with`]).
     pub held: Vec<(u64, u64)>,
 }
@@ -91,12 +92,17 @@ impl Tract {
 
     /// How many of the `count` positions from the monotone cursor `from` onward are held.
     pub fn held_in(&self, from: u64, count: u64) -> u64 {
-        if self.held.is_empty() {
+        self.runs_in(&self.held, from, count)
+    }
+
+    /// How many of the `count` positions from the monotone cursor `from` onward lie in `runs` (tract positions and lengths, none wrapping the tract's end, no two overlapping): [`Self::held_in`] for any such list.
+    pub fn runs_in(&self, runs: &[(u64, u64)], from: u64, count: u64) -> u64 {
+        if runs.is_empty() {
             return 0;
         }
         // A lap or more passes every position, so every held block: the answer for a whole lap, not a limit on the caller (the cursors keep clean space and fence room within one lap).
         if count >= self.len {
-            return self.held.iter().map(|&(_, n)| n).sum();
+            return runs.iter().map(|&(_, n)| n).sum();
         }
         let p = from % self.len;
         // The positions as one stretch, or two where they pass the tract's end.
@@ -106,7 +112,7 @@ impl Tract {
         let first = (p, (p + count).min(self.len));
         let second = (0, (p + count).saturating_sub(self.len));
         let mut total = 0;
-        for &(s, n) in &self.held {
+        for &(s, n) in runs {
             for (lo, hi) in [first, second] {
                 let (a, b) = (lo.max(s), hi.min(s + n));
                 if a < b {
@@ -186,9 +192,13 @@ impl Tract {
         }
         // THE LAP GUARD (field 2026-09-03: Leviathan's 43 danglings, no bad byte anywhere — the pointers were wrong, and blind appends turned wrong pointers into destroyed values). The clean invariant says no live block sits in [plow, reap+len); every historical loss class (missed repoint, cursor desync, pre-fix tombstone reuse) ends with exactly that broken, and the append is the moment breakage becomes loss. One map lookup per block makes lapping physically impossible: refuse before writing, emit so the embedder's log names the averted lap, and surface TractFull — the caller's ladder grows, the grow barrier realigns cursors onto provably live-free space, and the referenced bytes survive untouched.
         let mut placed: Vec<u64> = Vec::with_capacity(n as usize);
-        for i in 0..span {
+        let mut i = 0;
+        while i < span {
             let pos = (self.plow + i) % self.len;
-            if self.is_held(pos) {
+            // A held run is stepped over whole, not block by block: an extent can be millions of blocks (`Vault::extent_reserve`).
+            // The step stays inside the stretch: `span` is the least stretch holding `n` blocks that are not held, so its last block is not held, and no held run wraps the tract's end.
+            if let Some(&(s, hn)) = self.held.iter().find(|&&(s, hn)| pos >= s && pos - s < hn) {
+                i += s + hn - pos;
                 continue;
             }
             if live.is_referenced(pos) {
@@ -196,6 +206,7 @@ impl Tract {
                 return Err(Error::TractFull);
             }
             placed.push(pos);
+            i += 1;
         }
         // Staged, not written: the commit that will reference these writes them out first (Mirror::stage / drain).
         mirror.reserve_staged(n as usize);

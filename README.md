@@ -45,6 +45,19 @@ Redundancy protects against the medium; crash-proofness protects against the int
 └─────────────────────────────────────────────────────────────┘
 ```
 
+## Extents in the tract
+
+`src/vault/extents.rs` (2026-12-10, the owner's one-vault decision: a large writer's blocks lie in the vault, no area beside it).
+A writer of gigabytes at the medium's rate reserves a run of consecutive blocks of the tract (`Vault::extent_reserve`), writes raw blocks into it as they come (`extent_write`), and seals it with the content's length and BLAKE3 (`extent_seal`, which gives the unwritten tail back); `extent_read`, `extent`, `extents`, `extent_room`, `extent_blocks`, `extent_remove` and `extent_remove_owner` are the rest.
+
+- The reservation is a leaf of its own schema (`manifestus.raw`) under the extent's name, committed before a byte of the run is written: the placeholder. The run comes from the tract's clean space under the rollback fence, as a spine residence does, and the reserve reaps, commits or grows the tract to find it; a tract that cannot says `TractFull`.
+- The run is a held run of the tract for as long as the leaf stands: the plow steps over it and the reap passes over it unread. An extent is never moved and its blocks are never classified by what they hold (a writer's bytes may look like anything). The leaf is an ordinary sealed index block and moves with the reap like any leaf.
+- Writes go to both copies, each block written and read back, with no commit. This is the mirrored path; the one-copy split write for RAW video is not built here.
+- A removed extent (and a seal's tail) is not given back at once. Its leaf becomes a tombstone that keeps the run held until every generation the fence covers has the removal, then one commit deletes the tombstone and the run is ordinary tract space (`extent_tend`, run by every write's commit). The fence's promise holds for extents as for values, across a reopen too: the tombstone is in the index.
+- A power cut during a reserve leaves the extent whole or absent; during a write, an open extent with every finished write in it; during a seal, open or sealed. An extent found open at an open is sealed from the first copy to both, since the block in flight at the cut can differ between them. A session on one copy commits a generation around its first extent write, so the replication at the next open takes that copy for the newer and copies every standing extent's blocks from it.
+- The values' calls (`get`, `locate`, `put`, `delete`) refuse an extent's name, and `live_keys` does not list it.
+- An extent's blocks carry no seal of their own: the integrity of the content is the BLAKE3 the seal records, checked by whoever reads the whole of it.
+
 ## Single-copy extents (opt-in)
 
 `manifestus::extent` (2026-11-19, for ferros's RAW video): bulk data written once, at the medium's full rate, into an area the embedder gives it outside the tract, with no mirror and no write-verify (the owner: "single, no dual write").
@@ -256,7 +269,7 @@ Deviations from spec (uniform body-hash sealing, monotone cursors, heartbeat gen
 
 ## Status
 
-Engine complete and kill-tested on the host profile: 95 tests across thirteen suites, including four kill -9 harnesses (block, ring, vault, and mid-migration), a multi-lap large-value migration test, a legacy-format self-migration test, and the full-vault and memory tests that came from ferros's devices.
+Engine complete and kill-tested on the host profile: 165 tests across nineteen suites, including the kill -9 harnesses (block, ring, vault, mid-migration, and the lazy migrating open), the power cut at every block write of a spine move, a lazy session and an extent's reserve, write, seal and removal, a multi-lap large-value migration test, a legacy-format self-migration test, and the full-vault and memory tests that came from ferros's devices.
 Photon rides it thru kete, and ferros's vault process runs the no_std core.
 
 ## Terminology

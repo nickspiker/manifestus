@@ -9,13 +9,15 @@
 
 use crate::block::{Block, BlockDev, ZERO_BLOCK};
 use crate::error::{Error, Result};
-use crate::hamt::{DanglingPointer, Delta, Hamt, StalePointer};
+use crate::hamt::{DanglingPointer, Delta, Hamt, RawExtent, StalePointer};
 use crate::mirror::Mirror;
 use crate::ring::{any_sealed_block, append_root, kernel_key, is_signature, KernelPlace, Kernels, TryOnceMark, KERNEL_ROOM, read_root, read_root_mirrored, zero_ring, Ring, RootEntry, RootGeometry, SpineEntry, FENCE_K};
 use crate::tract::{Liveness, Tract};
 // `Box` imported by name: without the `std` feature (ferros builds manifestus no_std) there is no prelude to bring it in — lazy open's `Settling` box broke the kernel build (2026-10-25).
 use alloc::{boxed::Box, format, vec::Vec};
 use hashbrown::HashMap;
+
+mod extents;
 
 /// The vault's knowledge of what is referenced: tract lba → sealing hash. Rebuilt from the committed HAMT at open; maintained by deltas afterward. This IS the reap's liveness oracle.
 ///
@@ -313,6 +315,14 @@ pub struct Vault<A: BlockDev, B: BlockDev> {
     furrows_always: bool,
     /// The bytes of a spine entry the kernels' fields may take: [`KERNEL_ROOM`], less in a test of what happens when they do not fit.
     kernel_room: usize,
+    /// The tract extents of the committed head (`vault/extents.rs`): the standing ones and the removed ones the rollback fence still covers. Known once the open's walk is done.
+    extents: Vec<RawExtent>,
+    /// The runs of the tract held for extents, as (tract position, blocks): every run of `extents`, and a run being reserved before its leaf is committed. Joined to the residences' runs in `tract.held` (`Self::rehold`).
+    ext_held: Vec<(u64, u64)>,
+    /// The names of the extents reserved in this session while both copies were present: every block of theirs went to both copies or the call failed, so a seal of one has nothing to make the same.
+    ext_fresh: Vec<[u8; 32]>,
+    /// Whether this session, running on one copy, has committed a generation for its extent writes (`Self::extent_write`).
+    ext_solo: bool,
 }
 
 /// The open's walk of the committed index, resumable: the pointers still to read and what the read ones gave.
@@ -413,6 +423,10 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             pending_kernels: None,
             furrows_always: false,
             kernel_room: KERNEL_ROOM,
+            extents: Vec::new(),
+            ext_held: Vec::new(),
+            ext_fresh: Vec::new(),
+            ext_solo: false,
             settling: None,
         })
     }
@@ -545,6 +559,10 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             pending_kernels: None,
             furrows_always: false,
             kernel_room: KERNEL_ROOM,
+            extents: Vec::new(),
+            ext_held: Vec::new(),
+            ext_fresh: Vec::new(),
+            ext_solo: false,
             settling: None,
         })
     }
@@ -630,7 +648,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
                 let mut dangling = Vec::new();
                 {
                     let Self { ring, tract, hamt, .. } = &mut v;
-                    hamt.walk_live_repair(ring.mirror(), tract, &mut live, &mut stale, &mut dangling)?;
+                    v.extents = hamt.walk_live_repair(ring.mirror(), tract, &mut live, &mut stale, &mut dangling)?;
                 }
                 v.finish_open_live(live, stale, dangling, Some(report))?;
             }
@@ -684,6 +702,10 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             pending_kernels: None,
             furrows_always: false,
             kernel_room: KERNEL_ROOM,
+            extents: Vec::new(),
+            ext_held: Vec::new(),
+            ext_fresh: Vec::new(),
+            ext_solo: false,
             settling,
         })
     }
@@ -713,7 +735,8 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
                 return Ok(false);
             }
         }
-        let Settling { live, stale, .. } = *s;
+        let Settling { live, stale, visited, .. } = *s;
+        self.extents = visited.extents;
         self.finish_open_live(live, stale, Vec::new(), None)?;
         Ok(true)
     }
@@ -726,6 +749,8 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
 
     /// The open's tail (the live set built as each walk goes: the lazy one step by step, the repair one as it finds blocks), once the walk has found what is live: prune the stale and dangling pointers, build the live set, derive the reap and the fence, land a repair, probe for the wedge.
     fn finish_open_live(&mut self, live: LiveSet, stale: Vec<StalePointer>, dangling: Vec<DanglingPointer>, repair: Option<&mut RepairReport>) -> Result<()> {
+        // The tract extents the walk met (`self.extents`, set by the caller) are held before anything below appends a block: the plow steps over their runs from here on.
+        self.adopt_extents()?;
         // Pre-fix vaults (and a crash between a delete's zero and its retiring commit) leave stale pointers at zeroed slots. They are time bombs: the reap retires the slot, the plow reuses it, and the pointer flips from "reads as deleted" to Seal-on-open. Unlink them now, in RAM — the next commit persists the pruned index; a session that never commits changes nothing.
         {
             let Self { ring, tract, hamt, .. } = &mut *self;
@@ -1446,6 +1471,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         let base = self.tract.base;
         let block_pages = root.geometry.block_pages();
         self.tract.held = held_of(&root, head_gen, base, self.tract.len)?;
+        self.tract.held.extend_from_slice(&self.ext_held);
         // WHY/PROOF: `since` and `residency` are fields of a root entry, sealed by an unkeyed hash. A head below `since` (the entry it names was lost and the open fell back further) has served nothing here, and a residency whose slot count passes a u64 is never served; either is "not due", where the plain arithmetic would wrap.
         let served = (head_gen + 1).checked_sub(root.since);
         let due = match (served, root.residency.checked_mul(n)) {
@@ -1498,6 +1524,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         append_root(self.ring.mirror(), root.geometry, &mut root)?;
         self.ring.arrive(to);
         self.tract.held = held_of(&root, head_gen, base, self.tract.len)?;
+        self.tract.held.extend_from_slice(&self.ext_held);
         self.root = Some(root);
         self.migration = Migration::Moved { from, to };
         self.ring.mirror().emit(crate::events::StorageEvent::SpineMoved { from, to });
@@ -1506,8 +1533,12 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
 
     /// One reap window per commit while dead space exceeds 25% of the tract — incremental, bounded amplification, never stop-the-world. Skipped when the fence or clean headroom cannot host the window's survivors; ordinary commits raise both.
     fn maybe_reap(&mut self, now: i64) -> Result<()> {
-        let used = (self.tract.plow - self.tract.reap).min(self.tract.len);
-        let dead = used.saturating_sub(self.live.len() as u64);
+        // The removed extents the fence has let go of, first: their runs are room. A tract too tight for that commit keeps them one commit longer, never an error of the caller's own write, which has landed.
+        match self.extent_tend(now) {
+            Ok(_) | Err(Error::TractFull) | Err(Error::Fenced(_)) => {}
+            Err(e) => return Err(e),
+        }
+        let dead = self.dead_blocks();
         if dead << 2 > self.tract.len && self.reap_one_window(now)? {
             return Ok(());
         }
@@ -1520,6 +1551,17 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
 
     fn reap_window(&self) -> u64 {
         (self.tract.len >> 6).max(REAP_WINDOW_MIN)
+    }
+
+    /// The blocks of the occupied stretch that are neither live nor an extent's: what the reap gives back.
+    /// A tract extent the plow has stepped over is not dead space: counted as such, one extent of a quarter of the tract would have every commit reap a window for nothing.
+    /// The spine's residences are counted as they always were (a residence is a few blocks, and a vault with no extents reaps exactly when it did before extents were built).
+    fn dead_blocks(&self) -> u64 {
+        // WHY the min: a grow's realign can leave the cursors more than a lap apart until its commit, and a lap is all the tract holds (as `maybe_reap` always took it).
+        let used = (self.tract.plow - self.tract.reap).min(self.tract.len);
+        // WHY the saturating_sub: the live set is the committed one while the cursors are the session's (a staged window, a grow's realign), so for a moment it can count more blocks than the stretch.
+        // PROOF: a plain subtraction would then wrap to a dead count past the tract and send every commit into a reap (the form `maybe_reap` and `reclaim_ahead` had before the extents' runs were taken off).
+        used.saturating_sub(self.live.len() as u64 + self.tract.runs_in(&self.ext_held, self.tract.reap, used))
     }
 
     /// A display-grade snapshot of the engine's physique — the Settings vault page reads this thru kete's librarian (one message, no I/O beyond what RAM already holds).
@@ -1605,8 +1647,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         self.settle()?;
         let len = self.tract.len;
         let clean = self.tract.clean_blocks();
-        let occupied = self.tract.plow - self.tract.reap;
-        let dead = occupied.saturating_sub(self.live.len() as u64);
+        let dead = self.dead_blocks();
         let target = len >> 3;
         let short = clean < target;
         if !short && dead << 2 <= len {
@@ -2166,6 +2207,7 @@ fn replicate_into<S: BlockDev, D: BlockDev>(
     }
 
     // Tract: the winner's committed live set, via its head entry. A solo Mirror over a reborrowed device reuses the existing machinery; the borrow ends with the scope.
+    let raw: Vec<(u64, u64)>;
     let (live, tract_base) = {
         let solo: Mirror<&mut S, &mut S> = Mirror::from_parts(Some(&mut *src), None)?;
         let mut ring = Ring::open_at(solo, ring_log2, layout.spine_base)?;
@@ -2194,12 +2236,45 @@ fn replicate_into<S: BlockDev, D: BlockDev>(
         let mut hamt = Hamt::from_root(head.hamt_hash, head.hamt_lba);
         // The tree walk: the index's own blocks read, the values' furrows and extent runs by position, unread — the compare below reads every one of them on both sides anyway (2026-10-25: walk_live read every data block of the winner a block at a time first, and a diverged desktop vault took 42 s to open).
         let (mut nodes, mut referenced, mut stale) = (Vec::new(), Vec::new(), Vec::new());
-        hamt.walk_tree_collect(ring.mirror(), &tract, &mut nodes, &mut referenced, &mut stale)?;
+        let mut visited = crate::hamt::Visited::new(tract.len);
+        hamt.walk_tree_collect_with(ring.mirror(), &tract, &mut visited, &mut nodes, &mut referenced, &mut stale)?;
         let mut live: Vec<u64> = nodes.into_iter().map(|(l, _)| l).chain(referenced).collect();
         live.sort_unstable();
         live.dedup();
+        // The standing tract extents' runs, as runs: an extent is as many blocks as a writer asked for, never expanded to positions.
+        raw = visited.extents.iter().filter(|x| x.gone.is_none()).map(|x| (x.extent.first, x.extent.blocks)).collect();
         (live, layout.tract_base)
     };
+
+    // The tract extents' blocks, every one that differs: they are raw, with no seal to say which copy is sound, so the winner's (the copy with the newer generation, or the first) is the one kept.
+    // A step's blocks at a time on each side, as the live blocks below.
+    {
+        const STEP: usize = 1 << 8;
+        let (mut sbufs, mut dbufs): (Vec<crate::block::Block>, Vec<crate::block::Block>) = (Vec::new(), Vec::new());
+        let mut fix: Vec<(u64, crate::block::Block)> = Vec::new();
+        for &(first, blocks) in &raw {
+            let mut done = 0u64;
+            while done < blocks {
+                // WHY the min: a read is the run's rest, at most a step of blocks (the buffers' size).
+                let n = ((blocks - done) as usize).min(STEP);
+                let at = tract_base + first + done;
+                sbufs.clear();
+                sbufs.resize(n, ZERO_BLOCK);
+                dbufs.clear();
+                dbufs.resize(n, ZERO_BLOCK);
+                src.read_run(at, &mut sbufs)?;
+                dst.read_run(at, &mut dbufs)?;
+                fix.clear();
+                for k in 0..n {
+                    if sbufs[k] != dbufs[k] {
+                        fix.push((at + k as u64, sbufs[k]));
+                    }
+                }
+                out.tract_copied += write_verified_batch_solo(dst, &fix)?;
+                done += n as u64;
+            }
+        }
+    }
 
     // Every live block compared, consecutive positions as one read a side (in runs of at most a step), the differing ones copied a batch at a time: written, one flush, read back and compared — the discipline of write_verified_one, its flush shared.
     const STEP: usize = 1 << 8;
