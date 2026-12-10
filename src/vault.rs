@@ -11,7 +11,7 @@ use crate::block::{Block, BlockDev, ZERO_BLOCK};
 use crate::error::{Error, Result};
 use crate::hamt::{DanglingPointer, Delta, Hamt, StalePointer};
 use crate::mirror::Mirror;
-use crate::ring::{any_sealed_block, append_root, read_root, zero_ring, zero_ring_at, Ring, RootEntry, SpineEntry, FENCE_K, ROOT_SLOTS};
+use crate::ring::{any_sealed_block, append_root, read_root, read_root_mirrored, zero_ring, zero_ring_at, Ring, RootEntry, RootGeometry, SpineEntry, FENCE_K};
 use crate::tract::{Liveness, Tract};
 // `Box` imported by name: without the `std` feature (ferros builds manifestus no_std) there is no prelude to bring it in — lazy open's `Settling` box broke the kernel build (2026-10-25).
 use alloc::{boxed::Box, format, vec::Vec};
@@ -331,18 +331,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     }
 
     fn open_with(mut mirror: Mirror<A, B>, ring_log2: u8, now: i64, policy: crate::DeletePolicy, lazy: bool) -> Result<Self> {
-        // Migrating layout first: a root entry at blocks [0, 4) names the spine's residence.
-        {
-            let (a, b) = mirror.devices();
-            let root = match (a, b) {
-                (Some(a), _) => read_root(a)?,
-                (None, Some(b)) => read_root(b)?,
-                (None, None) => None,
-            };
-            if let Some(root) = root {
-                return Self::resume_migrating(mirror, root, policy);
-            }
-        }
+        // The host profile only: a vault of the migrating profile is opened with its root ring's geometry (`open_migrating`), which no device can be asked for. Met here, its root entries are no spine, nothing bootstraps, and the whole-file scan below finds its sealed blocks and refuses to format.
         match Ring::bootstrap_n(&mut mirror)? {
             Some(r) if lazy => {
                 let ring = Ring::open(mirror, r)?;
@@ -414,25 +403,18 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         })
     }
 
-    /// Genesis a MIGRATING vault (RING.md "Migrating Rings"): root ring at block 0, a band of `residences` spine residences after it, tract beyond the band. The spine hops to the next residence every `residency` rotations. Resuming an existing vault ignores these parameters — the layout is self-describing.
+    /// Open or genesis a MIGRATING vault (RING.md "Migrating Rings"): the root ring of `geometry` at block 0, a band of `residences` spine residences after it, tract beyond the band. The spine hops to the next residence every `residency` rotations. `geometry` is the board's value, needed at every open; resuming an existing vault ignores the other layout parameters, which its newest root entry carries.
     pub fn open_migrating(
         mut mirror: Mirror<A, B>,
+        geometry: RootGeometry,
         ring_log2: u8,
         residences: u64,
         residency: u64,
         now: i64,
         policy: crate::DeletePolicy,
     ) -> Result<Self> {
-        {
-            let (a, b) = mirror.devices();
-            let root = match (a, b) {
-                (Some(a), _) => read_root(a)?,
-                (None, Some(b)) => read_root(b)?,
-                (None, None) => None,
-            };
-            if let Some(root) = root {
-                return Self::resume_migrating(mirror, root, policy);
-            }
+        if let Some(root) = read_root_mirrored(&mut mirror, geometry)? {
+            return Self::resume_migrating(mirror, root, policy);
         }
         if Ring::bootstrap_n(&mut mirror)?.is_some() {
             return Err(Error::Corrupt(
@@ -458,31 +440,30 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             return Err(Error::Corrupt("migrating layout needs ≥2 residences and residency ≥1".into()));
         }
         let n = 1u64 << ring_log2;
-        let tract_base = ROOT_SLOTS + residences * n;
+        let tract_base = geometry.pages() + residences * n;
         let total = mirror.block_count();
         if total <= tract_base {
             return Err(Error::Corrupt(format!(
                 "device too small: {total} blocks ≤ root + band {tract_base}"
             )));
         }
-        // Root slots + first residence, then the root entry naming it, then spine genesis.
-        for slot in 0..ROOT_SLOTS {
-            mirror.write_verified(slot, &ZERO_BLOCK)?;
-        }
-        zero_ring_at(&mut mirror, ring_log2, ROOT_SLOTS)?;
+        // The root ring's every erase block and the first residence erased, then the root entry naming it, then spine genesis.
+        mirror.erase(0, geometry.pages())?;
+        zero_ring_at(&mut mirror, ring_log2, geometry.pages())?;
         let root = RootEntry {
             gen: 0,
             prev_hash: [0u8; 32],
+            geometry,
             ring_log2,
-            at: ROOT_SLOTS,
-            was: ROOT_SLOTS,
+            at: geometry.pages(),
+            was: geometry.pages(),
             since: 0,
             residences,
             residency,
             eagle_time: now,
         };
-        append_root(&mut mirror, &root)?;
-        let mut ring = Ring::open_at(mirror, ring_log2, ROOT_SLOTS)?;
+        append_root(&mut mirror, geometry, &root)?;
+        let mut ring = Ring::open_at(mirror, ring_log2, geometry.pages())?;
         let tract_blocks = total - tract_base;
         let entry = SpineEntry {
             gen: 0,
@@ -521,25 +502,6 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     /// Open with DANGLING-POINTER REPAIR — the recovery entry point for vaults bricked by the pre-fix tombstone bug (a fast-deleted key's pointer surviving into a reused slot). Walks the committed index tolerantly, prunes every pointer whose target is stale (zeroed) or dangling (reused/corrupt), COMMITS the pruned index, and reports exactly what was dropped. The values behind dangling pointers are unrecoverable by construction (their blocks were overwritten); everything else is preserved byte-for-byte. NEVER the default open: a strict open must keep refusing damage loudly — this is the explicitly-invoked salvage.
     pub fn open_repairing(mut mirror: Mirror<A, B>, ring_log2: u8, now: i64, policy: crate::DeletePolicy) -> Result<(Self, RepairReport)> {
         let mut report = RepairReport::default();
-        {
-            let (a, b) = mirror.devices();
-            let root = match (a, b) {
-                (Some(a), _) => read_root(a)?,
-                (None, Some(b)) => read_root(b)?,
-                (None, None) => None,
-            };
-            if let Some(root) = root {
-                let mut ring = Ring::open_at(mirror, root.ring_log2, root.at)?;
-                if ring.head().is_none() && root.was != root.at {
-                    let mirror = ring.into_mirror();
-                    ring = Ring::open_at(mirror, root.ring_log2, root.was)?;
-                }
-                let tract_base = ROOT_SLOTS + root.residences * (1u64 << root.ring_log2);
-                let mut vault = Self::resume_common_with(ring, tract_base, Some(root), Some(&mut report), policy)?;
-                vault.commit(now)?;
-                return Ok((vault, report));
-            }
-        }
         let Some(r) = Ring::bootstrap_n(&mut mirror)? else {
             return Err(Error::Corrupt("nothing bootstraps: not a vault (repair needs an existing spine)".into()));
         };
@@ -551,6 +513,23 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         Ok((vault, report))
     }
 
+    /// [`Self::open_repairing`] for a vault of the migrating profile, whose root ring's `geometry` the embedder gives as at every open.
+    pub fn open_migrating_repairing(mut mirror: Mirror<A, B>, geometry: RootGeometry, now: i64, policy: crate::DeletePolicy) -> Result<(Self, RepairReport)> {
+        let mut report = RepairReport::default();
+        let Some(root) = read_root_mirrored(&mut mirror, geometry)? else {
+            return Err(Error::Corrupt("no root entry: not a vault of the migrating profile (repair needs an existing root)".into()));
+        };
+        let mut ring = Ring::open_at(mirror, root.ring_log2, root.at)?;
+        if ring.head().is_none() && root.was != root.at {
+            let mirror = ring.into_mirror();
+            ring = Ring::open_at(mirror, root.ring_log2, root.was)?;
+        }
+        let tract_base = root.geometry.pages() + root.residences * (1u64 << root.ring_log2);
+        let mut vault = Self::resume_common_with(ring, tract_base, Some(root), Some(&mut report), policy)?;
+        vault.commit(now)?;
+        Ok((vault, report))
+    }
+
     /// Resume a migrating vault: spine at the root's current residence, falling back to the previous residence when the current one is empty (crash between the root update and the first commit at the new base — the A/B pattern).
     fn resume_migrating(mirror: Mirror<A, B>, root: RootEntry, policy: crate::DeletePolicy) -> Result<Self> {
         let mut ring = Ring::open_at(mirror, root.ring_log2, root.at)?;
@@ -558,7 +537,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             let mirror = ring.into_mirror();
             ring = Ring::open_at(mirror, root.ring_log2, root.was)?;
         }
-        let tract_base = ROOT_SLOTS + root.residences * (1u64 << root.ring_log2);
+        let tract_base = root.geometry.pages() + root.residences * (1u64 << root.ring_log2);
         Self::resume_common(ring, tract_base, Some(root), policy)
     }
 
@@ -1226,13 +1205,15 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         let n = 1u64 << root.ring_log2;
         // Compute from where the ring ACTUALLY is (a crash-fallback session may still be at `was`), so the new entry's fallback pointer is always truthful.
         let cur = self.ring.base();
-        let idx = (cur - ROOT_SLOTS) / n;
-        let next = ROOT_SLOTS + ((idx + 1) % root.residences) * n;
+        let first = root.geometry.pages();
+        let idx = (cur - first) / n;
+        let next = first + ((idx + 1) % root.residences) * n;
         zero_ring_at(self.ring.mirror(), root.ring_log2, next)?;
         let head_gen = self.ring.head().map(|h| h.gen).unwrap_or(0);
         let new_root = RootEntry {
             gen: root.gen + 1,
             prev_hash: root.body_hash(),
+            geometry: root.geometry,
             ring_log2: root.ring_log2,
             at: next,
             was: cur,
@@ -1241,7 +1222,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             residency: root.residency,
             eagle_time: now,
         };
-        append_root(self.ring.mirror(), &new_root)?;
+        append_root(self.ring.mirror(), root.geometry, &new_root)?;
         self.ring.set_base(next);
         self.root = Some(new_root);
         Ok(())
@@ -1583,14 +1564,23 @@ pub struct ReplicaSides {
 struct DeviceLayout {
     spine_base: u64,
     tract_base: u64,
-    has_root: bool,
+    /// The spine's exponent: the caller's on the host profile, the root entry's on the migrating one.
+    ring_log2: u8,
+    /// The root ring's geometry on the migrating profile.
+    root: Option<RootGeometry>,
 }
 
 /// Resolve a single device's layout: root entry (migrating profile, active residence decided by which base actually holds the higher committed generation) or legacy fixed ring at block 0.
-fn resolve_layout<D: BlockDev>(dev: &mut D, ring_log2: u8) -> Result<(DeviceLayout, Option<u64>, u64)> {
+fn resolve_layout<D: BlockDev>(dev: &mut D, ring_log2: u8, geometry: Option<RootGeometry>) -> Result<(DeviceLayout, Option<u64>, u64)> {
     let n = 1u64 << ring_log2;
-    if let Some(root) = read_root(dev)? {
-        let band = ROOT_SLOTS + root.residences * (1u64 << root.ring_log2);
+    let root = match geometry {
+        Some(g) => read_root(dev, g)?,
+        None => None,
+    };
+    if let Some(root) = root {
+        let n = 1u64 << root.ring_log2;
+        let ring_log2 = root.ring_log2;
+        let band = root.geometry.pages() + root.residences * n;
         let (gen_at, slot_at) = best_gen(dev, n, ring_log2, root.at)?;
         let (gen_was, slot_was) = best_gen(dev, n, ring_log2, root.was)?;
         let (gen, slot, base) = if gen_at >= gen_was {
@@ -1599,13 +1589,13 @@ fn resolve_layout<D: BlockDev>(dev: &mut D, ring_log2: u8) -> Result<(DeviceLayo
             (gen_was, slot_was, root.was)
         };
         return Ok((
-            DeviceLayout { spine_base: base, tract_base: band, has_root: true },
+            DeviceLayout { spine_base: base, tract_base: band, ring_log2, root: Some(root.geometry) },
             gen,
             slot,
         ));
     }
     let (gen, slot) = best_gen(dev, n, ring_log2, 0)?;
-    Ok((DeviceLayout { spine_base: 0, tract_base: n, has_root: false }, gen, slot))
+    Ok((DeviceLayout { spine_base: 0, tract_base: n, ring_log2, root: None }, gen, slot))
 }
 
 /// Mirror resync — NEVER a file copy. Block-level, hash-compare-skip, write-verified, idempotent; I/O proportional to live + diverged data. Decides the winner by the highest valid generation found in either spine (each device resolved thru its OWN root, so a crash mid-migration on one mirror converges correctly), then converges the loser: root slots, spine slots, then the winner's committed live set.
@@ -1617,14 +1607,32 @@ pub fn verified_replicate<A: BlockDev, B: BlockDev>(
     verified_replicate_reporting(a, b, ring_log2).map(|(copied, _)| copied)
 }
 
+/// [`verified_replicate`] for two copies of a vault of the migrating profile: `geometry` is the board's root ring geometry, as at every open; the spine's exponent is the root entry's.
+pub fn verified_replicate_migrating<A: BlockDev, B: BlockDev>(
+    a: &mut A,
+    b: &mut B,
+    geometry: RootGeometry,
+) -> Result<(Replicated, Option<ReplicaSides>)> {
+    replicate_reporting(a, b, 0, Some(geometry))
+}
+
 /// [`verified_replicate`], and what it found on each side when the two were not already converged (`None` on the converged fast path).
 pub fn verified_replicate_reporting<A: BlockDev, B: BlockDev>(
     a: &mut A,
     b: &mut B,
     ring_log2: u8,
 ) -> Result<(Replicated, Option<ReplicaSides>)> {
-    let (la, gen_a, slot_a) = resolve_layout(a, ring_log2)?;
-    let (lb, gen_b, slot_b) = resolve_layout(b, ring_log2)?;
+    replicate_reporting(a, b, ring_log2, None)
+}
+
+fn replicate_reporting<A: BlockDev, B: BlockDev>(
+    a: &mut A,
+    b: &mut B,
+    ring_log2: u8,
+    geometry: Option<RootGeometry>,
+) -> Result<(Replicated, Option<ReplicaSides>)> {
+    let (la, gen_a, slot_a) = resolve_layout(a, ring_log2, geometry)?;
+    let (lb, gen_b, slot_b) = resolve_layout(b, ring_log2, geometry)?;
 
     // CONVERGED FAST PATH (2026-09-10, photon on Android: the live walk below read every live block of BOTH mirrors at every open — 72 MB a side, five seconds on the screen thread, Android's ANR threshold to the second). Same generation in the same slot of the same residence, byte-identical head block (it carries the Merkle root, so a same-gen split brain reads as different) and equal extents ⇒ the committed state is the same on both sides, and every live block reached both devices before that head was committed (a secondary that failed a data write is dropped for the session and never receives the commit, so its generation lags and the walk runs). Nothing to reconcile.
     if gen_a.is_some() && gen_a == gen_b && slot_a == slot_b && la.spine_base == lb.spine_base && a.block_count() == b.block_count() {
@@ -1637,7 +1645,7 @@ pub fn verified_replicate_reporting<A: BlockDev, B: BlockDev>(
     }
 
     let sides = ReplicaSides { gen_a, gen_b, blocks_a: a.block_count(), blocks_b: b.block_count(), a_into_b: gen_a >= gen_b };
-    let copied = if sides.a_into_b { replicate_into(a, b, ring_log2)? } else { replicate_into(b, a, ring_log2)? };
+    let copied = if sides.a_into_b { replicate_into(a, b, ring_log2, geometry)? } else { replicate_into(b, a, ring_log2, geometry)? };
     Ok((copied, Some(sides)))
 }
 
@@ -1664,9 +1672,9 @@ fn replicate_into<S: BlockDev, D: BlockDev>(
     src: &mut S,
     dst: &mut D,
     ring_log2: u8,
+    geometry: Option<RootGeometry>,
 ) -> Result<Replicated> {
     let mut out = Replicated::default();
-    let n = 1u64 << ring_log2;
     let mut sbuf = ZERO_BLOCK;
     let mut dbuf = ZERO_BLOCK;
 
@@ -1675,17 +1683,32 @@ fn replicate_into<S: BlockDev, D: BlockDev>(
         dst.grow(src.block_count())?;
     }
 
-    let (layout, _, _) = resolve_layout(src, ring_log2)?;
+    let (layout, _, _) = resolve_layout(src, ring_log2, geometry)?;
+    let ring_log2 = layout.ring_log2;
+    let n = 1u64 << ring_log2;
 
-    // Root slots (migrating profile): every slot where the bytes differ, write-verified.
-    if layout.has_root {
-        for slot in 0..ROOT_SLOTS {
-            src.read(slot, &mut sbuf)?;
-            dst.read(slot, &mut dbuf)?;
-            if sbuf != dbuf {
-                write_verified_one(dst, slot, &sbuf)?;
-                out.spine_copied += 1;
+    // Root ring (migrating profile): an erase block at a time. A block with any page that differs is erased on the loser and the winner's written pages copied in order, write-verified: a page cannot be rewritten in place on the flash this ring is shaped for.
+    if let Some(g) = layout.root {
+        let mut block = 0;
+        while block < g.pages() {
+            let mut differs = false;
+            for slot in block..block + g.block_pages() {
+                src.read(slot, &mut sbuf)?;
+                dst.read(slot, &mut dbuf)?;
+                differs |= sbuf != dbuf;
             }
+            if differs {
+                dst.erase(block, g.block_pages())?;
+                dst.flush()?;
+                for slot in block..block + g.block_pages() {
+                    src.read(slot, &mut sbuf)?;
+                    if sbuf != ZERO_BLOCK {
+                        write_verified_one(dst, slot, &sbuf)?;
+                        out.spine_copied += 1;
+                    }
+                }
+            }
+            block += g.block_pages();
         }
     }
 

@@ -301,6 +301,29 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
         }
     }
 
+    /// Erase `count` blocks from `lba` on every present device ([`BlockDev::erase`]), each device's erase read back as zeros before the next device is touched: the same order and the same failure matrix as a write (the first device must hold it or the call fails with the second untouched; a second device that fails is dropped for the session). Staged appends are written out first.
+    pub fn erase(&mut self, lba: u64, count: u64) -> Result<()> {
+        self.drain()?;
+        for i in 0..count {
+            self.forget(lba + i);
+        }
+        match (self.a.as_mut(), self.b.as_mut()) {
+            (Some(a), b) => {
+                erase_one(a, lba, count, &mut self.scratch)?;
+                if let Some(b) = b {
+                    if erase_one(b, lba, count, &mut self.scratch).is_err() {
+                        self.b = None;
+                        self.degraded = true;
+                        self.events.emit(StorageEvent::MirrorDegraded);
+                    }
+                }
+                Ok(())
+            }
+            (None, Some(b)) => erase_one(b, lba, count, &mut self.scratch),
+            (None, None) => Err(Error::Corrupt("mirror has no devices".into())),
+        }
+    }
+
     /// Concurrent bulk write: fan the whole batch out to both rings on separate threads (each writes + read-back-verifies its own device with a private scratch), then reconcile. The primary stays authoritative — its failure fails the op; a secondary failure drops the ring and flips `degraded`. This is the hybrid for the data-block phase of a commit; the authoritative spine commit still uses the sequential [`write_verified`]. A single device, or a batch below [`PAR_BATCH_THRESHOLD`], falls back to sequential. Per-block discipline is unchanged: write → flush → read back → compare → retry once.
     pub fn write_verified_batch(&mut self, blocks: &[(u64, &Block)]) -> Result<()> {
         self.drain()?;
@@ -513,6 +536,28 @@ fn write_one<D: BlockDev>(dev: &mut D, lba: u64, buf: &Block, scratch: &mut Bloc
         }
     }
     Err(Error::Verify(lba))
+}
+
+/// erase, flush, read every block back as zeros; one retry; then a hard error naming the first block that did not read erased.
+fn erase_one<D: BlockDev>(dev: &mut D, lba: u64, count: u64, scratch: &mut Block) -> Result<()> {
+    let mut bad = lba;
+    for _attempt in 0..2 {
+        dev.erase(lba, count)?;
+        dev.flush()?;
+        let mut clean = true;
+        for i in 0..count {
+            dev.read(lba + i, scratch)?;
+            if scratch != &ZERO_BLOCK {
+                clean = false;
+                bad = lba + i;
+                break;
+            }
+        }
+        if clean {
+            return Ok(());
+        }
+    }
+    Err(Error::Verify(bad))
 }
 
 /// One device grown: told the old extent when the caller knows it (`BlockDev::grow_from`), else `grow`.

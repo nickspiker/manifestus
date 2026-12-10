@@ -49,6 +49,18 @@ pub trait BlockDev: Send {
         Ok(())
     }
 
+    /// Erase `count` blocks from `lba`: afterwards each of them reads as [`ZERO_BLOCK`] until it is written, and the erase is durable when this returns.
+    /// The engine calls it for an append ring's next erase block before the first entry goes into that block (the root ring, and a spine residence on a device whose erase block is more than a page), and for a whole residence before the spine arrives in it; always whole erase blocks of the geometry the embedder gave ([`crate::ring::RootGeometry`]).
+    /// Default: zeros written, block by block, which is all a device that rewrites in place needs (a host file, managed flash behind its FTL).
+    /// A raw NAND backend must do the real thing here: erase every erase block the range covers (a page there cannot be programmed twice without it), and answer an erased page with zeros (erased cells read as all ones, so it stores each page complemented or knows which pages it has not programmed), because the engine's Empty is the zero block and nothing it programs is all zeros (every block it writes begins with the magic).
+    /// A power cut part way may leave the range's pages reading as anything (the old page, zeros, noise): the rings classify each of those and find their newest entry all the same.
+    fn erase(&mut self, lba: u64, count: u64) -> Result<()> {
+        for i in 0..count {
+            self.write(lba + i, &ZERO_BLOCK)?;
+        }
+        Ok(())
+    }
+
     /// The most blocks this device can ever hold: a fixed window or partition says its size, so the vault grows its tract to fill it and then says full (`Error::TractFull`) instead of asking for more (ferros's Pro, 2026-11-23: a tract one window short asked to double past an 8 GiB window and every write failed as Corrupt). Default: no bound (a host file grows).
     fn max_blocks(&self) -> u64 {
         u64::MAX
@@ -96,6 +108,9 @@ impl<D: BlockDev + ?Sized> BlockDev for &mut D {
     }
     fn discard(&mut self, lba: u64, count: u64) -> Result<()> {
         (**self).discard(lba, count)
+    }
+    fn erase(&mut self, lba: u64, count: u64) -> Result<()> {
+        (**self).erase(lba, count)
     }
     fn flush(&mut self) -> Result<()> {
         (**self).flush()

@@ -1,7 +1,7 @@
 //! Migrating rings (RING.md "Migrating Rings"): two-level bootstrap, fixed-residency hops, A/B crash fallback, replication across a migration.
 
 use manifestus::{DeletePolicy, 
-    append_root, read_root, verified_replicate, FileDev, Mirror, RootEntry, Vault, ROOT_SLOTS,
+    append_root, read_root, verified_replicate_migrating, FileDev, Mirror, RootEntry, RootGeometry, Vault,
 };
 use tempfile::TempDir;
 
@@ -10,7 +10,12 @@ const R_LOG2: u8 = 4;
 const N: u64 = 1 << R_LOG2;
 const RESIDENCES: u64 = 3;
 const RESIDENCY: u64 = 2;
-const BLOCKS: u64 = ROOT_SLOTS + RESIDENCES * N + 512;
+/// The root ring: four erase blocks of two pages.
+fn geo() -> RootGeometry {
+    RootGeometry::new(1, 2).unwrap()
+}
+const ROOT_PAGES: u64 = 8;
+const BLOCKS: u64 = ROOT_PAGES + RESIDENCES * N + 512;
 
 fn key(i: u64) -> [u8; 32] {
     *blake3::hash(&i.to_le_bytes()).as_bytes()
@@ -30,14 +35,14 @@ fn paths(dir: &TempDir, name: &str) -> (std::path::PathBuf, std::path::PathBuf) 
 fn genesis(pa: &std::path::Path, pb: &std::path::Path) -> Vault<FileDev, FileDev> {
     let a = FileDev::create(pa, BLOCKS).unwrap();
     let b = FileDev::create(pb, BLOCKS).unwrap();
-    Vault::open_migrating(Mirror::new(a, b), R_LOG2, RESIDENCES, RESIDENCY, 1_000, DeletePolicy::UnlinkOnly).unwrap()
+    Vault::open_migrating(Mirror::new(a, b), geo(), R_LOG2, RESIDENCES, RESIDENCY, 1_000, DeletePolicy::UnlinkOnly).unwrap()
 }
 
 fn reopen(pa: &std::path::Path, pb: &std::path::Path) -> Vault<FileDev, FileDev> {
     let a = FileDev::open(pa).unwrap();
     let b = FileDev::open(pb).unwrap();
-    // Plain open — the layout is self-describing; no migrating-specific entry point needed.
-    Vault::open(Mirror::new(a, b), R_LOG2, 2_000, DeletePolicy::UnlinkOnly).unwrap()
+    // The same call as genesis: the geometry is the board's, the rest is read off the newest root entry.
+    Vault::open_migrating(Mirror::new(a, b), geo(), R_LOG2, RESIDENCES, RESIDENCY, 2_000, DeletePolicy::UnlinkOnly).unwrap()
 }
 
 #[test]
@@ -51,8 +56,8 @@ fn migrating_genesis_and_plain_reopen() {
         assert_eq!(v.get(&key(1)).unwrap(), Some(b"alpha".to_vec()));
     }
     let mut a = FileDev::open(&pa).unwrap();
-    let root = read_root(&mut a).unwrap().expect("root entry present");
-    assert_eq!(root.at, ROOT_SLOTS, "first residence");
+    let root = read_root(&mut a, geo()).unwrap().expect("root entry present");
+    assert_eq!(root.at, ROOT_PAGES, "first residence");
     drop(a);
 
     let mut v = reopen(&pa, &pb);
@@ -82,7 +87,7 @@ fn spine_hops_residences_and_data_survives() {
         }
     }
     let mut a = FileDev::open(&pa).unwrap();
-    let root = read_root(&mut a).unwrap().expect("root entry present");
+    let root = read_root(&mut a, geo()).unwrap().expect("root entry present");
     assert!(root.gen >= 3, "multiple migrations happened (root gen {})", root.gen);
     assert!(root.at != root.was, "current and previous residences differ");
     drop(a);
@@ -110,8 +115,8 @@ fn ab_fallback_when_migration_tore_before_first_commit() {
         let b = FileDev::open(&pb).unwrap();
         let mut mirror = Mirror::new(a, b);
         let (da, _) = mirror.devices();
-        let old = read_root(da.unwrap()).unwrap().unwrap();
-        let next = ROOT_SLOTS + (((old.at - ROOT_SLOTS) / N + 1) % RESIDENCES) * N;
+        let old = read_root(da.unwrap(), geo()).unwrap().unwrap();
+        let next = ROOT_PAGES + (((old.at - ROOT_PAGES) / N + 1) % RESIDENCES) * N;
         // Zero the next residence on both mirrors (step 1 of the migration).
         for slot in 0..N {
             mirror
@@ -126,7 +131,7 @@ fn ab_fallback_when_migration_tore_before_first_commit() {
             since: 10_000, // far future — no immediate re-hop
             ..old
         };
-        append_root(&mut mirror, &torn).unwrap();
+        append_root(&mut mirror, geo(), &torn).unwrap();
         // Crash here: nothing ever committed at `next`.
     }
     let mut v = reopen(&pa, &pb);
@@ -151,19 +156,19 @@ fn replication_converges_migrating_pair() {
     {
         let a = FileDev::open(&pa).unwrap();
         let mirror: Mirror<FileDev, FileDev> = Mirror::from_parts(Some(a), None).unwrap();
-        let mut v = Vault::open(mirror, R_LOG2, 2_000, DeletePolicy::UnlinkOnly).unwrap();
+        let mut v = Vault::open_migrating(mirror, geo(), R_LOG2, RESIDENCES, RESIDENCY, 2_000, DeletePolicy::UnlinkOnly).unwrap();
         for i in 10..60u64 {
             v.put(&key(i), &val(i), 2_000 + i as i64).unwrap();
         }
     }
     let mut a = FileDev::open(&pa).unwrap();
     let mut b = FileDev::open(&pb).unwrap();
-    verified_replicate(&mut a, &mut b, R_LOG2).unwrap();
+    verified_replicate_migrating(&mut a, &mut b, geo()).unwrap();
     // Idempotent second pass.
-    let out2 = verified_replicate(&mut a, &mut b, R_LOG2).unwrap();
+    let (out2, _) = verified_replicate_migrating(&mut a, &mut b, geo()).unwrap();
     assert_eq!((out2.spine_copied, out2.tract_copied), (0, 0));
 
-    let mut v = Vault::open(Mirror::new(a, b), R_LOG2, 3_000, DeletePolicy::UnlinkOnly).unwrap();
+    let mut v = Vault::open_migrating(Mirror::new(a, b), geo(), R_LOG2, RESIDENCES, 1, 3_000, DeletePolicy::UnlinkOnly).unwrap();
     for i in 0..60u64 {
         assert_eq!(v.get(&key(i)).unwrap(), Some(val(i)), "key {i} after replication");
     }
@@ -183,7 +188,7 @@ fn migrating_kill_child_worker() {
     };
     let a = FileDev::open(std::path::Path::new(&format!("{base}-a.vsf"))).unwrap();
     let b = FileDev::open(std::path::Path::new(&format!("{base}-b.vsf"))).unwrap();
-    let mut v = Vault::open(Mirror::new(a, b), R_LOG2, 5_000, DeletePolicy::UnlinkOnly).unwrap();
+    let mut v = Vault::open_migrating(Mirror::new(a, b), geo(), R_LOG2, RESIDENCES, 1, 5_000, DeletePolicy::UnlinkOnly).unwrap();
     let mut i = match v.get(&counter_key()).unwrap() {
         Some(bytes) => u64::from_le_bytes(bytes.try_into().unwrap()),
         None => 0,
@@ -209,14 +214,14 @@ fn migrating_survives_kill_nine_with_exact_committed_prefix() {
     let exe = std::env::current_exe().unwrap();
     let dir = TempDir::new().unwrap();
     let base = dir.path().join("mkill").to_str().unwrap().to_string();
-    let blocks = ROOT_SLOTS + RESIDENCES * N + 16384;
+    let blocks = ROOT_PAGES + RESIDENCES * N + 16384;
     FileDev::create(std::path::Path::new(&format!("{base}-a.vsf")), blocks).unwrap();
     FileDev::create(std::path::Path::new(&format!("{base}-b.vsf")), blocks).unwrap();
     // Genesis once, cleanly, with a 1-rotation residency: migrations every 16 commits, so kills land before, during, and after hops across the rounds.
     {
         let a = FileDev::open(std::path::Path::new(&format!("{base}-a.vsf"))).unwrap();
         let b = FileDev::open(std::path::Path::new(&format!("{base}-b.vsf"))).unwrap();
-        Vault::open_migrating(Mirror::new(a, b), R_LOG2, RESIDENCES, 1, 4_000, DeletePolicy::UnlinkOnly).unwrap();
+        Vault::open_migrating(Mirror::new(a, b), geo(), R_LOG2, RESIDENCES, 1, 4_000, DeletePolicy::UnlinkOnly).unwrap();
     }
 
     let mut last_count = 0u64;
@@ -238,7 +243,7 @@ fn migrating_survives_kill_nine_with_exact_committed_prefix() {
         // Reopen cold thru the two-level bootstrap. The committed counter C defines the exact visible prefix: keys 0..C intact; key C either fully present (payload committed, counter in flight) or fully absent; key C+1 impossible.
         let a = FileDev::open(std::path::Path::new(&format!("{base}-a.vsf"))).unwrap();
         let b = FileDev::open(std::path::Path::new(&format!("{base}-b.vsf"))).unwrap();
-        let mut v = Vault::open(Mirror::new(a, b), R_LOG2, 6_000, DeletePolicy::UnlinkOnly).unwrap();
+        let mut v = Vault::open_migrating(Mirror::new(a, b), geo(), R_LOG2, RESIDENCES, 1, 6_000, DeletePolicy::UnlinkOnly).unwrap();
         let c = match v.get(&counter_key()).unwrap() {
             Some(bytes) => u64::from_le_bytes(bytes.try_into().unwrap()),
             None => 0,
@@ -267,7 +272,7 @@ fn migrating_survives_kill_nine_with_exact_committed_prefix() {
         // The vault's handles go first: a ring is one engine's while its FileDev lives (LIB-07), so the root read below would be Busy under them.
         drop(v);
         let mut da = FileDev::open(std::path::Path::new(&format!("{base}-a.vsf"))).unwrap();
-        let root = read_root(&mut da).unwrap().expect("root entry must survive kill -9");
+        let root = read_root(&mut da, geo()).unwrap().expect("root entry must survive kill -9");
         assert!(root.gen >= last_root_gen, "round {round}: root generations monotone");
         last_root_gen = root.gen;
     }

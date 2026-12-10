@@ -429,69 +429,76 @@ impl<A: BlockDev, B: BlockDev> Ring<A, B> {
         Ok(classify(&buf, slot, Some(self.ring_log2)))
     }
 
-    fn search(&mut self, mut lo: u64, hi: u64) -> Result<Option<(u64, SpineEntry)>> {
-        // Restore the anchor: advance lo past Corrupt blocks (killswitch bounds this to ~1).
-        let mut lo_entry = loop {
-            if lo > hi {
-                return Ok(None);
-            }
-            match self.gen_at(lo)? {
-                Classified::Corrupt => lo += 1,
-                Classified::Empty => break None,
-                Classified::Valid(e) => break Some(e),
-            }
-        };
-
-        let mut lo_slot = lo;
-        let mut hi = hi;
-        while lo < hi {
-            let mid = (lo + hi + 1) >> 1;
-            match self.gen_at(mid)? {
-                Classified::Corrupt => {
-                    // Ambiguous: no pruning decision possible — search both halves, take the higher generation.
-                    let left = self.search(lo, mid - 1)?;
-                    let right = self.search(mid, hi)?;
-                    return Ok(max_by_gen(left, right));
-                }
-                cls => {
-                    let mid_gen = match &cls {
-                        Classified::Valid(e) => Some(e.gen),
-                        _ => None,
-                    };
-                    let lo_gen = lo_entry.as_ref().map(|e: &SpineEntry| e.gen);
-                    if mid_gen > lo_gen {
-                        lo = mid;
-                        lo_slot = mid;
-                        lo_entry = match cls {
-                            Classified::Valid(e) => Some(e),
-                            _ => None,
-                        };
-                    } else {
-                        hi = mid - 1;
-                    }
-                }
-            }
-        }
-        Ok(lo_entry.map(|e| (lo_slot, e)))
+    fn search(&mut self, lo: u64, hi: u64) -> Result<Option<(u64, SpineEntry)>> {
+        let found = search_head(lo, hi, &mut |slot| {
+            Ok(match self.gen_at(slot)? {
+                Classified::Valid(e) => Probe::Valid(e.gen, e),
+                Classified::Empty => Probe::Empty,
+                Classified::Corrupt => Probe::Corrupt,
+            })
+        })?;
+        Ok(found.map(|(slot, _, e)| (slot, e)))
     }
 }
 
-fn max_by_gen(
-    a: Option<(u64, SpineEntry)>,
-    b: Option<(u64, SpineEntry)>,
-) -> Option<(u64, SpineEntry)> {
-    match (a, b) {
-        (Some(x), Some(y)) => {
-            if x.1.gen >= y.1.gen {
-                Some(x)
-            } else {
-                Some(y)
+/// What one slot of an append ring holds, to the head search: a valid entry and its generation, nothing (erased or never written: below every generation), or something that cannot be compared.
+pub(crate) enum Probe<T> {
+    Valid(u64, T),
+    Empty,
+    Corrupt,
+}
+
+/// The newest valid entry among slots `lo..=hi` of an append ring (generation g at slot g modulo the ring's length), as (slot, generation, entry): the one search the spine and the root ring share.
+/// It bisects on the rotated-maximum invariant (from slot 0 up to the head the generations rise and are above everything after the head) and searches BOTH halves around a Corrupt slot, where no pruning decision is possible, keeping the higher generation.
+/// A ring that is part erased is the same picture: an erased slot is Empty, which sorts below every generation exactly as a slot of the lap before does, so a whole erased block ahead of the head, a block cut short mid erase (some of its slots Empty, some still the oldest lap's entries, some noise) and an erased first block with the lap before behind it all leave the head where the bisection ends.
+pub(crate) fn search_head<T>(mut lo: u64, hi: u64, at: &mut dyn FnMut(u64) -> Result<Probe<T>>) -> Result<Option<(u64, u64, T)>> {
+    // Restore the anchor: advance lo past Corrupt blocks (killswitch bounds this to ~1).
+    let mut lo_entry = loop {
+        if lo > hi {
+            return Ok(None);
+        }
+        match at(lo)? {
+            Probe::Corrupt => lo += 1,
+            Probe::Empty => break None,
+            Probe::Valid(g, e) => break Some((g, e)),
+        }
+    };
+
+    let mut lo_slot = lo;
+    let mut hi = hi;
+    while lo < hi {
+        let mid = (lo + hi + 1) >> 1;
+        match at(mid)? {
+            Probe::Corrupt => {
+                // Ambiguous: no pruning decision possible — search both halves, take the higher generation.
+                let left = search_head(lo, mid - 1, at)?;
+                let right = search_head(mid, hi, at)?;
+                return Ok(match (left, right) {
+                    (Some(x), Some(y)) => Some(if x.1 >= y.1 { x } else { y }),
+                    (x, None) => x,
+                    (None, y) => y,
+                });
+            }
+            probe => {
+                let mid_gen = match &probe {
+                    Probe::Valid(g, _) => Some(*g),
+                    _ => None,
+                };
+                let lo_gen = lo_entry.as_ref().map(|(g, _)| *g);
+                if mid_gen > lo_gen {
+                    lo = mid;
+                    lo_slot = mid;
+                    lo_entry = match probe {
+                        Probe::Valid(g, e) => Some((g, e)),
+                        _ => None,
+                    };
+                } else {
+                    hi = mid - 1;
+                }
             }
         }
-        (Some(x), None) => Some(x),
-        (None, Some(y)) => Some(y),
-        (None, None) => None,
     }
+    Ok(lo_entry.map(|(g, e)| (lo_slot, g, e)))
 }
 
 /// Generic "is anything real here" check for the whole-file trash scan: RÅ magic + self-hash valid, ANY schema (spine entries, HAMT nodes, furrows all count). 2^-256 false-positive rate — a valid block is its own proof.
@@ -540,8 +547,53 @@ pub fn zero_ring_at<A: BlockDev, B: BlockDev>(
 
 // ============================================================================ root ring (migrating profile) ==========================================
 
-/// Root ring size: 4 slots at block 0. Written once per spine MIGRATION — the level-0 node of the wear tree (RING.md "Migrating Rings").
-pub const ROOT_SLOTS: u64 = 4;
+/// The root ring's geometry: a board value the embedder gives at every open and at genesis.
+/// It is never discovered from the device: a reader must know which blocks are the ring, and where an erase block ends, before it reads the first of them.
+///
+/// The ring is an append ring of whole erase blocks, at least two (the owner, 2026-12-10).
+/// Why not the four fixed slots it was: raw NAND cannot rewrite a page in place, and four adjacent 4 KiB slots share one erase block, so rewriting one of them erases the newest valid entry with it; the same cells would also take every erase the ring ever makes.
+/// Only the newest root entry points at the live spine, the older ones are history, not copies, so the newest must survive every step of writing its successor: with two erase blocks or more, the block being erased is never the one that holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootGeometry {
+    block_pages_log2: u8,
+    blocks_log2: u8,
+}
+
+impl RootGeometry {
+    /// The least the design allows, and what managed flash uses: two erase blocks of one page each.
+    pub const SMALLEST: RootGeometry = RootGeometry { block_pages_log2: 0, blocks_log2: 1 };
+
+    /// A ring of `1 << blocks_log2` erase blocks of `1 << block_pages_log2` pages (4 KiB blocks) each.
+    pub fn new(block_pages_log2: u8, blocks_log2: u8) -> Result<Self> {
+        // WHY/PROOF: a ring of one erase block has nowhere to keep the newest entry while that block is erased for the next one, so every lap would pass thru a moment with no root at all.
+        if blocks_log2 == 0 {
+            return Err(Error::Corrupt("root ring of one erase block: the newest entry would be erased with it".into()));
+        }
+        // WHY/PROOF: the two exponents are added and shifted into a u64 block count; a sum of 64 or more is a shift past the type (a panic in debug, a wrapped count in release), and a ring of 2^32 pages is already 16 TiB.
+        if block_pages_log2 as u32 + blocks_log2 as u32 > 32 {
+            return Err(Error::Corrupt(format!("root ring of 2^{} pages", block_pages_log2 as u32 + blocks_log2 as u32)));
+        }
+        Ok(Self { block_pages_log2, blocks_log2 })
+    }
+
+    pub fn block_pages_log2(&self) -> u8 {
+        self.block_pages_log2
+    }
+
+    pub fn blocks_log2(&self) -> u8 {
+        self.blocks_log2
+    }
+
+    /// Pages in one erase block.
+    pub fn block_pages(&self) -> u64 {
+        1u64 << self.block_pages_log2
+    }
+
+    /// Pages in the whole ring: the blocks `0..pages()` of each device, and where the tract begins.
+    pub fn pages(&self) -> u64 {
+        1u64 << (self.block_pages_log2 + self.blocks_log2)
+    }
+}
 
 /// Root schema identifier.
 pub const SCHEMA_ROOT: &str = "manifestus.root";
@@ -552,6 +604,8 @@ pub struct RootEntry {
     pub gen: u64,
     /// hp of the previous root entry's body; first migration chain start = [0u8; 32].
     pub prev_hash: [u8; 32],
+    /// The root ring's own geometry, as the writer was given it: a reader given another board's value is told so instead of reading a ring that is not there.
+    pub geometry: RootGeometry,
     /// Spine ring exponent (N = 1 << r) — identical at every residence.
     pub ring_log2: u8,
     /// CURRENT spine residence base (absolute block).
@@ -560,7 +614,7 @@ pub struct RootEntry {
     pub was: u64,
     /// Spine generation at arrival: rotations here = (spine_gen - since) >> ring_log2.
     pub since: u64,
-    /// Residence count in the band (band = [ROOT_SLOTS, ROOT_SLOTS + residences << ring_log2)).
+    /// Residence count in the band (band = [pages, pages + residences << ring_log2)).
     pub residences: u64,
     /// Rotations per residence before migrating.
     pub residency: u64,
@@ -585,6 +639,8 @@ impl RootEntry {
         let pairs: Vec<(&str, VsfType)> = vec![
             ("gen", VsfType::u(self.gen as usize, false)),
             ("prev", VsfType::hp(self.prev_hash.to_vec())),
+            ("erase", VsfType::u(self.geometry.block_pages_log2 as usize, false)),
+            ("blocks", VsfType::u(self.geometry.blocks_log2 as usize, false)),
             ("ring", VsfType::u(self.ring_log2 as usize, false)),
             ("at", VsfType::u(self.at as usize, false)),
             ("was", VsfType::u(self.was as usize, false)),
@@ -627,6 +683,8 @@ impl RootEntry {
         }
         let mut gen = None;
         let mut prev = None;
+        let mut erase = None;
+        let mut blocks = None;
         let mut ring = None;
         let mut at = None;
         let mut was = None;
@@ -642,7 +700,9 @@ impl RootEntry {
             match (name.as_str(), value) {
                 ("gen", v) if as_u64(&v).is_some() => gen = as_u64(&v),
                 ("prev", VsfType::hp(h)) => prev = Some(to32(&h)?),
-                ("ring", v) if as_u64(&v).is_some() => ring = as_u64(&v).map(|x| x as u8),
+                ("erase", v) if as_u64(&v).is_some() => erase = as_u64(&v),
+                ("blocks", v) if as_u64(&v).is_some() => blocks = as_u64(&v),
+                ("ring", v) if as_u64(&v).is_some() => ring = as_u64(&v),
                 ("at", v) if as_u64(&v).is_some() => at = as_u64(&v),
                 ("was", v) if as_u64(&v).is_some() => was = as_u64(&v),
                 ("since", v) if as_u64(&v).is_some() => since = as_u64(&v),
@@ -652,10 +712,18 @@ impl RootEntry {
                 _ => {}
             }
         }
+        let erase = erase.ok_or_else(|| Error::Corrupt("root: missing erase".into()))?;
+        let blocks = blocks.ok_or_else(|| Error::Corrupt("root: missing blocks".into()))?;
+        let ring = ring.ok_or_else(|| Error::Corrupt("root: missing ring".into()))?;
+        // WHY/PROOF: the three exponents are read off the block, whose seal is an unkeyed hash; each is narrowed to a u8 and shifted by, so a crafted 2^8 + 4 would pass as 4 and a crafted 200 would shift past the type. `RootGeometry::new` holds the first two; the ring's is held as SpineEntry::decode holds it.
+        if erase > 32 || blocks > 32 || ring == 0 || ring > 32 {
+            return Err(Error::Corrupt(format!("root: exponents erase {erase} blocks {blocks} ring {ring}")));
+        }
         Ok(Self {
             gen: gen.ok_or_else(|| Error::Corrupt("root: missing gen".into()))?,
             prev_hash: prev.ok_or_else(|| Error::Corrupt("root: missing prev".into()))?,
-            ring_log2: ring.ok_or_else(|| Error::Corrupt("root: missing ring".into()))?,
+            geometry: RootGeometry::new(erase as u8, blocks as u8)?,
+            ring_log2: ring as u8,
             at: at.ok_or_else(|| Error::Corrupt("root: missing at".into()))?,
             was: was.ok_or_else(|| Error::Corrupt("root: missing was".into()))?,
             since: since.ok_or_else(|| Error::Corrupt("root: missing since".into()))?,
@@ -675,29 +743,68 @@ impl RootEntry {
     }
 }
 
-/// Newest valid root entry across the 4 root slots, or None (legacy layout / empty device).
-/// Slot congruence (gen & 3 == slot) is enforced the same way as spine entries.
-pub fn read_root<D: BlockDev>(dev: &mut D) -> Result<Option<RootEntry>> {
-    let mut best: Option<RootEntry> = None;
-    let mut buf = ZERO_BLOCK;
-    for slot in 0..ROOT_SLOTS.min(dev.block_count()) {
-        dev.read(slot, &mut buf)?;
-        if let Ok(e) = RootEntry::decode(&buf) {
-            if e.gen & (ROOT_SLOTS - 1) == slot && best.as_ref().map(|b| e.gen > b.gen).unwrap_or(true) {
-                best = Some(e);
-            }
-        }
+/// One root slot classified, as the spine's slots are: a sealed root entry of this geometry at the slot its generation names is Valid, a zero block is Empty, anything else Corrupt.
+fn probe_root(block: &Block, slot: u64, geometry: RootGeometry) -> Probe<RootEntry> {
+    if block == &ZERO_BLOCK {
+        return Probe::Empty;
     }
-    Ok(best)
+    match RootEntry::decode(block) {
+        Ok(e) if e.geometry == geometry && e.gen & (geometry.pages() - 1) == slot => Probe::Valid(e.gen, e),
+        _ => Probe::Corrupt,
+    }
 }
 
-/// Append a root entry at slot gen & 3, write-verified on every present device.
+/// The newest valid root entry on one device, or None (an empty device, or one that is not of the migrating profile): the spine's own binary search ([`search_head`]) over the ring's pages, which may be part erased.
+/// `geometry` is the embedder's board value; an entry written under another geometry is not valid here.
+pub fn read_root<D: BlockDev>(dev: &mut D, geometry: RootGeometry) -> Result<Option<RootEntry>> {
+    // WHY the min: a device shorter than the ring (an empty file about to be refused, a truncated copy) has no blocks past its end to read; the slots it does have are searched and the caller's own size check says the rest.
+    let pages = geometry.pages().min(dev.block_count());
+    if pages == 0 {
+        return Ok(None);
+    }
+    let mut buf = ZERO_BLOCK;
+    let found = search_head(0, pages - 1, &mut |slot| {
+        dev.read(slot, &mut buf)?;
+        Ok(probe_root(&buf, slot, geometry))
+    })?;
+    Ok(found.map(|(_, _, e)| e))
+}
+
+/// The newest valid root entry of a mirror: each present copy searched ([`read_root`]), the higher generation kept.
+/// An append torn on one copy leaves that copy one entry behind the other until the next append or a replication pass; reading both means the session starts from the entry that was written, whichever copy holds it.
+pub fn read_root_mirrored<A: BlockDev, B: BlockDev>(mirror: &mut Mirror<A, B>, geometry: RootGeometry) -> Result<Option<RootEntry>> {
+    let (a, b) = mirror.devices();
+    let ra = match a {
+        Some(a) => read_root(a, geometry)?,
+        None => None,
+    };
+    let rb = match b {
+        Some(b) => read_root(b, geometry)?,
+        None => None,
+    };
+    Ok(match (ra, rb) {
+        (Some(x), Some(y)) => Some(if x.gen >= y.gen { x } else { y }),
+        (x, None) => x,
+        (None, y) => y,
+    })
+}
+
+/// Append a root entry at the page its generation names (generation modulo the ring's pages), on every present device, each verified before the next ([`Mirror::write_verified`]).
+/// When that page is the first of its erase block the whole block is erased first ([`Mirror::erase`]): the block holds the oldest entries of the ring, and the newest entry is the last page of the block before it, which no step here touches.
+/// A crash mid erase, after the erase and before the write, or with the write torn on one copy therefore leaves the entry before this one valid and findable ([`read_root`]).
 pub fn append_root<A: BlockDev, B: BlockDev>(
     mirror: &mut Mirror<A, B>,
+    geometry: RootGeometry,
     entry: &RootEntry,
 ) -> Result<()> {
-    let block = entry.encode();
-    mirror.write_verified(entry.gen & (ROOT_SLOTS - 1), &block)
+    if entry.geometry != geometry {
+        return Err(Error::Corrupt("root entry of another geometry than its ring".into()));
+    }
+    let slot = entry.gen & (geometry.pages() - 1);
+    if slot & (geometry.block_pages() - 1) == 0 {
+        mirror.erase(slot, geometry.block_pages())?;
+    }
+    mirror.write_verified(slot, &entry.encode())
 }
 
 #[cfg(test)]
