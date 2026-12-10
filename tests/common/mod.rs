@@ -53,11 +53,18 @@ pub struct MemDev {
     power: Arc<Power>,
     /// The most blocks the device can hold (`BlockDev::max_blocks`): u64::MAX for one that grows as a host file does.
     max: u64,
+    /// Raw NAND's rule: a page that holds anything cannot be written again until it is erased (written with zeros, the default `BlockDev::erase`). A write that breaks it fails.
+    nand: bool,
 }
 
 impl MemDev {
     pub fn new(blocks: u64, power: &Arc<Power>) -> MemDev {
-        MemDev { blocks: Arc::new(Mutex::new(vec![ZERO_BLOCK; blocks as usize])), power: power.clone(), max: u64::MAX }
+        MemDev { blocks: Arc::new(Mutex::new(vec![ZERO_BLOCK; blocks as usize])), power: power.clone(), max: u64::MAX, nand: false }
+    }
+
+    /// A device that refuses to program a page twice, as raw NAND does.
+    pub fn nand(blocks: u64, power: &Arc<Power>) -> MemDev {
+        MemDev { nand: true, ..MemDev::new(blocks, power) }
     }
 
     /// A device of a fixed size, as a partition is.
@@ -67,12 +74,12 @@ impl MemDev {
 
     /// The device as the next boot finds it: the same blocks, on power that is on.
     pub fn rebooted(&self) -> MemDev {
-        MemDev { blocks: Arc::new(Mutex::new(self.blocks.lock().unwrap().clone())), power: Power::on(), max: self.max }
+        MemDev { blocks: Arc::new(Mutex::new(self.blocks.lock().unwrap().clone())), power: Power::on(), max: self.max, nand: self.nand }
     }
 
     /// A copy of the device as it stands, on another supply: the same start for many runs.
     pub fn forked(&self, power: &Arc<Power>) -> MemDev {
-        MemDev { blocks: Arc::new(Mutex::new(self.blocks.lock().unwrap().clone())), power: power.clone(), max: self.max }
+        MemDev { blocks: Arc::new(Mutex::new(self.blocks.lock().unwrap().clone())), power: power.clone(), max: self.max, nand: self.nand }
     }
 
     /// A block as it lies on the device, whatever the power.
@@ -119,6 +126,9 @@ impl BlockDev for MemDev {
         let supply = self.supply();
         let mut blocks = self.blocks.lock().unwrap();
         let at = blocks.get_mut(lba as usize).ok_or(Error::Bounds(lba))?;
+        if self.nand && *at != ZERO_BLOCK && *buf != ZERO_BLOCK {
+            return Err(Error::Corrupt(format!("page {lba} programmed twice without an erase")));
+        }
         match supply {
             Supply::On => {
                 *at = *buf;

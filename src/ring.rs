@@ -280,6 +280,12 @@ pub struct Ring<A: BlockDev, B: BlockDev> {
     base: u64,
     /// Cached head after open/append: (slot, entry).
     head: Option<(u64, SpineEntry)>,
+    /// Migrating profile: the residence before this one and the first generation written here. Generations below it lie at the old base, where the fence's look back reads them ([`Self::recent_fences`]). None on the host profile and in a vault's first residence.
+    prev: Option<(u64, u64)>,
+    /// Pages in an erase block of the device, as an exponent, where a page cannot be rewritten in place (raw NAND); 0 where it can (a host file, managed flash), and then nothing here erases.
+    erase_log2: u8,
+    /// The first generation written at this base, whose residence was erased whole before it ([`Self::arrive`]); 0 for a ring that never moved.
+    since: u64,
 }
 
 impl<A: BlockDev, B: BlockDev> Ring<A, B> {
@@ -328,11 +334,20 @@ impl<A: BlockDev, B: BlockDev> Ring<A, B> {
 
     /// Open a ring at an arbitrary base (migrating profile) and find its head.
     pub fn open_at(mirror: Mirror<A, B>, ring_log2: u8, base: u64) -> Result<Self> {
+        Self::open_residence(mirror, ring_log2, base, 0, 0, None)
+    }
+
+    /// Open a ring in a residence of the migrating profile and find its head: `erase_log2`, the pages in an erase block as an exponent (0 where pages rewrite in place); `since`, the first generation written at this base (the root entry's); `prev`, the base before this one, if the spine has moved.
+    /// `since` matters to the search: the residence was erased whole and its first entry went to slot `since` modulo N, so until the first pass is complete the entries begin there and not at slot 0 ([`Self::head_search`]).
+    pub fn open_residence(mirror: Mirror<A, B>, ring_log2: u8, base: u64, erase_log2: u8, since: u64, prev: Option<u64>) -> Result<Self> {
         let mut ring = Self {
             mirror,
             ring_log2,
             base,
             head: None,
+            prev: prev.map(|old| (old, since)),
+            erase_log2,
+            since,
         };
         ring.head = ring.head_search()?;
         Ok(ring)
@@ -367,13 +382,26 @@ impl<A: BlockDev, B: BlockDev> Ring<A, B> {
 
         let slot = entry.gen & (self.n() - 1);
         let block = entry.encode();
+        // Raw NAND (an erase block of more than a page): a page cannot be programmed twice, so the erase block is erased before the first entry of a lap goes into it, exactly as the root ring's is. What it held is the oldest entries of the ring, a whole lap less a block behind the head, and the vault refuses at genesis a ring too short for that to clear the rollback fence's look back.
+        // Not on the first pass thru a residence: it was erased whole on arrival ([`Self::arrive`]), and its blocks are still erased until the pass comes back round to the block it started in.
+        if self.erase_log2 > 0 {
+            let pages = 1u64 << self.erase_log2;
+            let started_in_block = self.since & (pages - 1);
+            let first_pass = entry.gen >= self.since && entry.gen - self.since < self.n() - started_in_block;
+            if slot & (pages - 1) == 0 && !first_pass {
+                self.mirror.erase(self.base + slot, pages)?;
+            }
+        }
         self.mirror.write_verified(self.base + slot, &block)?;
         self.head = Some((slot, entry.clone()));
         Ok(())
     }
 
-    /// Move the ring to a fresh residence (migrating profile). The caller has zeroed the region and recorded the move in the root ring; the cached head (an entry, not an address) rides across unchanged — the next append lands at the new base.
-    pub fn set_base(&mut self, base: u64) {
+    /// Move the ring to a fresh residence (migrating profile). The caller has erased the whole region and recorded the move in the root ring; the cached head (an entry, not an address) rides across unchanged, and the next append lands at the new base. The old base is kept: the generations up to the head lie there, and the fence's look back reads them from it.
+    pub fn arrive(&mut self, base: u64) {
+        let since = self.head.as_ref().map_or(0, |(_, h)| h.gen + 1);
+        self.prev = Some((self.base, since));
+        self.since = since;
         self.base = base;
     }
 
@@ -408,7 +436,12 @@ impl<A: BlockDev, B: BlockDev> Ring<A, B> {
         for back in 0..count {
             let gen = head_gen - back;
             let slot = gen & (n - 1);
-            self.mirror.read(self.base + slot, &mut buf)?;
+            // A generation from before the spine arrived here lies in the residence before this one, which the vault holds until the look back no longer reaches it.
+            let base = match self.prev {
+                Some((old, since)) if gen < since => old,
+                _ => self.base,
+            };
+            self.mirror.read(base + slot, &mut buf)?;
             match classify(&buf, slot, Some(self.ring_log2)) {
                 Classified::Valid(e) if e.gen == gen => out.push(Some(e)),
                 _ => out.push(None),
@@ -418,6 +451,8 @@ impl<A: BlockDev, B: BlockDev> Ring<A, B> {
     }
 
     /// Find the newest valid entry: bisect on the rotated-maximum invariant, branching BOTH halves around Corrupt blocks (no pruning decision is possible on an ambiguous read). Returns None for a ring with no valid entries.
+    ///
+    /// The slots are searched in the order they were first written: from slot `since` modulo N round to the slot before it (slot 0 round to slot N - 1 for a ring that never moved, where `since` is 0). A residence the spine arrived in part way round holds, on its first pass, entries from that slot on and nothing before it; counted from that slot it is the same picture as a young ring that began at slot 0, and once the pass is complete any starting slot serves.
     pub fn head_search(&mut self) -> Result<Option<(u64, SpineEntry)>> {
         let n = self.n();
         self.search(0, n - 1)
@@ -430,14 +465,16 @@ impl<A: BlockDev, B: BlockDev> Ring<A, B> {
     }
 
     fn search(&mut self, lo: u64, hi: u64) -> Result<Option<(u64, SpineEntry)>> {
-        let found = search_head(lo, hi, &mut |slot| {
-            Ok(match self.gen_at(slot)? {
+        let mask = self.n() - 1;
+        let first = self.since & mask;
+        let found = search_head(lo, hi, &mut |place| {
+            Ok(match self.gen_at((place + first) & mask)? {
                 Classified::Valid(e) => Probe::Valid(e.gen, e),
                 Classified::Empty => Probe::Empty,
                 Classified::Corrupt => Probe::Corrupt,
             })
         })?;
-        Ok(found.map(|(slot, _, e)| (slot, e)))
+        Ok(found.map(|(place, _, e)| ((place + first) & mask, e)))
     }
 }
 
@@ -598,7 +635,8 @@ impl RootGeometry {
 /// Root schema identifier.
 pub const SCHEMA_ROOT: &str = "manifestus.root";
 
-/// One root entry: where the spine ring lives now (and lived before), plus the residency bookkeeping that decides when it moves again.
+/// One root entry: where the spine ring lives now, where it lived before and where it goes next, plus the residency bookkeeping that decides when it moves.
+/// A residence is a run of `1 << ring_log2` blocks of the tract's own clean space (the owner, 2026-12-10: no band), named here by its first block on the device; the tract begins right after the root ring.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RootEntry {
     pub gen: u64,
@@ -614,8 +652,8 @@ pub struct RootEntry {
     pub was: u64,
     /// Spine generation at arrival: rotations here = (spine_gen - since) >> ring_log2.
     pub since: u64,
-    /// Residence count in the band (band = [pages, pages + residences << ring_log2)).
-    pub residences: u64,
+    /// The residence reserved ahead for the next move (absolute block), so a migration never has to find a clean run. None while the tract has had no room for one: the vault tries again at later commits, and a migration that comes due meanwhile is put off.
+    pub next: Option<u64>,
     /// Rotations per residence before migrating.
     pub residency: u64,
     pub eagle_time: i64,
@@ -645,11 +683,12 @@ impl RootEntry {
             ("at", VsfType::u(self.at as usize, false)),
             ("was", VsfType::u(self.was as usize, false)),
             ("since", VsfType::u(self.since as usize, false)),
-            ("band", VsfType::u(self.residences as usize, false)),
             ("stay", VsfType::u(self.residency as usize, false)),
             ("time", VsfType::e(EtType::e6(self.eagle_time))),
         ];
-        for (name, value) in pairs {
+        // `next` is written only when a residence is reserved: no reserved number stands for "none".
+        let next = self.next.map(|n| ("next", VsfType::u(n as usize, false)));
+        for (name, value) in pairs.into_iter().chain(next) {
             put(VsfType::d(vsf::Ascii::name(name)).flatten(), &mut cursor);
             put(value.flatten(), &mut cursor);
         }
@@ -689,7 +728,7 @@ impl RootEntry {
         let mut at = None;
         let mut was = None;
         let mut since = None;
-        let mut band = None;
+        let mut next = None;
         let mut stay = None;
         let mut time = None;
         while block.get(ptr) == Some(&b'd') {
@@ -706,7 +745,7 @@ impl RootEntry {
                 ("at", v) if as_u64(&v).is_some() => at = as_u64(&v),
                 ("was", v) if as_u64(&v).is_some() => was = as_u64(&v),
                 ("since", v) if as_u64(&v).is_some() => since = as_u64(&v),
-                ("band", v) if as_u64(&v).is_some() => band = as_u64(&v),
+                ("next", v) if as_u64(&v).is_some() => next = as_u64(&v),
                 ("stay", v) if as_u64(&v).is_some() => stay = as_u64(&v),
                 ("time", VsfType::e(EtType::e6(t))) => time = Some(t),
                 _ => {}
@@ -727,7 +766,7 @@ impl RootEntry {
             at: at.ok_or_else(|| Error::Corrupt("root: missing at".into()))?,
             was: was.ok_or_else(|| Error::Corrupt("root: missing was".into()))?,
             since: since.ok_or_else(|| Error::Corrupt("root: missing since".into()))?,
-            residences: band.ok_or_else(|| Error::Corrupt("root: missing band".into()))?,
+            next,
             residency: stay.ok_or_else(|| Error::Corrupt("root: missing stay".into()))?,
             eagle_time: time.ok_or_else(|| Error::Corrupt("root: missing time".into()))?,
         })
@@ -792,19 +831,40 @@ pub fn read_root_mirrored<A: BlockDev, B: BlockDev>(mirror: &mut Mirror<A, B>, g
 /// Append a root entry at the page its generation names (generation modulo the ring's pages), on every present device, each verified before the next ([`Mirror::write_verified`]).
 /// When that page is the first of its erase block the whole block is erased first ([`Mirror::erase`]): the block holds the oldest entries of the ring, and the newest entry is the last page of the block before it, which no step here touches.
 /// A crash mid erase, after the erase and before the write, or with the write torn on one copy therefore leaves the entry before this one valid and findable ([`read_root`]).
+///
+/// A page that is not the first of its block and does not read erased on every present copy is passed over: the entry takes the next generation, and with it the next page, until it meets an erased page or a block's first (which is erased for it). That is the page an append was torn on before a power cut: it holds no valid entry, and on raw NAND it cannot be programmed a second time. `entry.gen` is the generation written when this returns; the search reads round the page left behind as it reads round any corrupt one.
 pub fn append_root<A: BlockDev, B: BlockDev>(
     mirror: &mut Mirror<A, B>,
     geometry: RootGeometry,
-    entry: &RootEntry,
+    entry: &mut RootEntry,
 ) -> Result<()> {
     if entry.geometry != geometry {
         return Err(Error::Corrupt("root entry of another geometry than its ring".into()));
     }
-    let slot = entry.gen & (geometry.pages() - 1);
-    if slot & (geometry.block_pages() - 1) == 0 {
-        mirror.erase(slot, geometry.block_pages())?;
+    mirror.drain()?;
+    // It ends: the generation rises a page at a time and reaches a block's first page within one erase block.
+    loop {
+        let slot = entry.gen & (geometry.pages() - 1);
+        if slot & (geometry.block_pages() - 1) == 0 {
+            mirror.erase(slot, geometry.block_pages())?;
+            return mirror.write_verified(slot, &entry.encode());
+        }
+        let mut erased = true;
+        let mut buf = ZERO_BLOCK;
+        let (a, b) = mirror.devices();
+        if let Some(a) = a {
+            a.read(slot, &mut buf)?;
+            erased &= buf == ZERO_BLOCK;
+        }
+        if let Some(b) = b {
+            b.read(slot, &mut buf)?;
+            erased &= buf == ZERO_BLOCK;
+        }
+        if erased {
+            return mirror.write_verified(slot, &entry.encode());
+        }
+        entry.gen += 1;
     }
-    mirror.write_verified(slot, &entry.encode())
 }
 
 #[cfg(test)]

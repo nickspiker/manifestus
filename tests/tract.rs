@@ -29,7 +29,7 @@ fn mk(dir: &TempDir, name: &str, blocks: u64) -> Mirror<FileDev, FileDev> {
 }
 
 fn tract(len: u64) -> Tract {
-    Tract { base: 0, len, plow: 0, reap: 0, fence_limit: None, reserve_waived: false }
+    Tract { base: 0, len, plow: 0, reap: 0, fence_limit: None, reserve_waived: false, held: Vec::new() }
 }
 
 #[test]
@@ -128,4 +128,71 @@ fn originals_survive_until_reap_retires_them() {
         t.read(&mut m, lba, &mut buf).unwrap();
         assert_eq!(buf, seal(tag), "block {lba} intact");
     }
+}
+
+// ============================================================================ held runs (the spine's residences) =====================================
+
+/// The plow steps over a held run: an append that meets one places its blocks on either side, never in it, and the plow ends past both.
+#[test]
+fn appends_step_over_a_held_run() {
+    let dir = TempDir::new().unwrap();
+    let mut m = mk(&dir, "held", 32);
+    let mut t = tract(32);
+    t.held = vec![(4, 4), (10, 2)];
+    assert_eq!(t.clean_blocks(), 26, "the held blocks are no append's room");
+    let blocks: Vec<Block> = (0..9).map(seal).collect();
+    let placed = t.append(&mut m, &NoLive, &blocks).unwrap();
+    assert_eq!(placed, vec![0, 1, 2, 3, 8, 9, 12, 13, 14]);
+    assert_eq!(t.plow, 15, "the plow passed the nine blocks and the six held ones");
+    assert_eq!(t.clean_blocks(), 17);
+    // What was held is untouched on the device, and each block lies where it was placed.
+    let mut buf = ZERO_BLOCK;
+    for held in [4, 5, 6, 7, 10, 11] {
+        t.read(&mut m, held, &mut buf).unwrap();
+        assert_eq!(buf, ZERO_BLOCK, "held position {held} was written");
+    }
+    for (i, &pos) in placed.iter().enumerate() {
+        t.read(&mut m, pos, &mut buf).unwrap();
+        assert_eq!(buf, seal(i as u64));
+    }
+}
+
+/// A held run at the plow itself, at the tract's end, and across a lap: the count of held blocks in a stretch, and appends that wrap around them.
+#[test]
+fn held_runs_at_the_plow_at_the_end_and_over_a_wrap() {
+    let dir = TempDir::new().unwrap();
+    let mut m = mk(&dir, "wrap", 16);
+    let mut t = tract(16);
+    t.held = vec![(0, 2), (14, 2)];
+    assert_eq!(t.held_in(0, 16), 4);
+    assert_eq!(t.held_in(13, 4), 3, "positions 13, 14, 15 and 0: three held");
+    assert_eq!(t.held_in(2, 12), 0);
+    let placed = t.append(&mut m, &NoLive, &[seal(0), seal(1)]).unwrap();
+    assert_eq!(placed, vec![2, 3], "an append at a held plow starts past the run");
+    assert_eq!(t.plow, 4);
+    // The rest of the lap, then the reap frees the first blocks and an append wraps over both runs.
+    let rest: Vec<Block> = (2..12).map(seal).collect();
+    assert_eq!(t.append(&mut m, &NoLive, &rest).unwrap(), (4..14).collect::<Vec<u64>>());
+    assert_eq!(t.clean_blocks(), 0, "what is left of the lap is held");
+    assert!(matches!(t.append(&mut m, &NoLive, &[seal(99)]), Err(manifestus::Error::TractFull)));
+    t.reap = 6;
+    assert_eq!(t.clean_blocks(), 4, "positions 2 to 5 came clean; the two held at the lap's start are no room");
+    let placed = t.append(&mut m, &NoLive, &[seal(20), seal(21), seal(22)]).unwrap();
+    assert_eq!(placed, vec![2, 3, 4], "over the run at the end and the run at the start");
+    assert_eq!(t.plow, 16 + 5);
+}
+
+/// The fence counts the stretch an append covers, held blocks and all: an append that would step over a held run to a block past the limit is refused whole.
+#[test]
+fn the_fence_counts_the_held_blocks_an_append_steps_over() {
+    let dir = TempDir::new().unwrap();
+    let mut m = mk(&dir, "fence", 32);
+    let mut t = tract(32);
+    t.held = vec![(2, 4)];
+    t.fence_limit = Some(7);
+    assert_eq!(t.fence_room(), Some(3), "seven blocks to the limit, four of them held");
+    assert!(matches!(t.append(&mut m, &NoLive, &[seal(0), seal(1), seal(2), seal(3)]), Err(manifestus::Error::Fenced(0))));
+    assert_eq!(t.plow, 0, "a refused append moved nothing");
+    assert_eq!(t.append(&mut m, &NoLive, &[seal(0), seal(1), seal(2)]).unwrap(), vec![0, 1, 6]);
+    assert_eq!(t.plow, 7);
 }

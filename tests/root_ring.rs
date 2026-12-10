@@ -14,15 +14,15 @@ fn entry(gen: u64, prev: [u8; 32], geometry: RootGeometry) -> RootEntry {
         at: 1_000 + gen * 16,
         was: 1_000 + gen.saturating_sub(1) * 16,
         since: gen * 32,
-        residences: 3,
+        next: (gen % 3 != 0).then_some(2_000 + gen * 16),
         residency: 2,
         eagle_time: 5_000 + gen as i64,
     }
 }
 
-/// A mirror of two devices of `blocks` blocks on one supply.
+/// A mirror of two devices of `blocks` blocks on one supply, both holding raw NAND's rule: a page programmed twice without an erase fails the write, and the test with it.
 fn mirror(blocks: u64, power: &std::sync::Arc<Power>) -> (Mirror<MemDev, MemDev>, MemDev, MemDev) {
-    let (a, b) = (MemDev::new(blocks, power), MemDev::new(blocks, power));
+    let (a, b) = (MemDev::nand(blocks, power), MemDev::nand(blocks, power));
     (Mirror::new(a.clone(), b.clone()), a, b)
 }
 
@@ -31,7 +31,8 @@ fn append_gens(m: &mut Mirror<MemDev, MemDev>, g: RootGeometry, from: u64, to: u
     let mut prev = if from == 0 { [0u8; 32] } else { entry(from - 1, [0u8; 32], g).body_hash() };
     for gen in from..to {
         let e = entry(gen, prev, g);
-        append_root(m, g, &e)?;
+        let mut e = e;
+        append_root(m, g, &mut e)?;
         prev = e.body_hash();
     }
     Ok(())
@@ -107,7 +108,7 @@ fn an_entry_of_another_geometry_is_not_a_root() {
     let (mut m, mut a, _) = mirror(16, &power);
     append_gens(&mut m, g, 0, 3).unwrap();
     assert!(read_root(&mut a, other).unwrap().is_none(), "a reader given another board's geometry finds no root");
-    assert!(append_root(&mut m, other, &entry(3, [0u8; 32], g)).is_err());
+    assert!(append_root(&mut m, other, &mut entry(3, [0u8; 32], g)).is_err());
 }
 
 /// Crash, mid erase: the erase of the next block stopped part way on the first copy (one page erased, one left as noise, the rest still the oldest entries), the second copy untouched.
@@ -241,13 +242,44 @@ fn a_power_cut_at_any_write_leaves_a_newest_entry() {
                     let mut m = Mirror::new(a, b);
                     let found = read_root_mirrored(&mut m, g).unwrap().map(|e| e.gen);
                     assert_eq!(found, found_a.max(found_b));
-                    // And the ring goes on from there.
+                    // And the ring goes on from there, on devices that refuse a page programmed twice: the next entry takes the next generation, or the one after where the cut left a torn page in its way.
                     if let Some(f) = found {
                         append_gens(&mut m, g, f + 1, f + 2).unwrap();
-                        assert_eq!(read_root_mirrored(&mut m, g).unwrap().unwrap().gen, f + 1);
+                        let after = read_root_mirrored(&mut m, g).unwrap().unwrap().gen;
+                        assert!(after == f + 1 || (tear && after == f + 2), "{g:?} from {base} tear {tear} cut {cut}: after {f} came {after}");
+                        append_gens(&mut m, g, after + 1, after + 2).unwrap();
+                        assert_eq!(read_root_mirrored(&mut m, g).unwrap().unwrap().gen, after + 1);
                     }
                 }
             }
         }
     }
+}
+
+/// A page an append was torn on is passed over by the next append: the entry takes the next generation and the next page, and the search reads round the page left behind.
+#[test]
+fn an_append_passes_over_a_torn_page() {
+    let g = RootGeometry::new(2, 1).unwrap();
+    let power = Power::on();
+    let (mut m, a, b) = mirror(16, &power);
+    append_gens(&mut m, g, 0, 2).unwrap();
+    // Generation 2's page torn on the first copy alone, as a cut mid write leaves it.
+    let mut torn = entry(2, [0u8; 32], g).encode();
+    torn[1 << 11..(1 << 11) + (1 << 6)].fill(0xFF);
+    a.poke(2, &torn);
+    let mut m = Mirror::new(a.rebooted(), b.rebooted());
+    assert_eq!(read_root_mirrored(&mut m, g).unwrap().unwrap().gen, 1);
+    let mut next = entry(2, entry(1, [0u8; 32], g).body_hash(), g);
+    append_root(&mut m, g, &mut next).unwrap();
+    assert_eq!(next.gen, 3, "the entry was written a generation on, at the page after the torn one");
+    assert_eq!(read_root_mirrored(&mut m, g).unwrap().unwrap(), next);
+    // A torn last page of a block: the next page is a block's first, erased for the entry.
+    let (mut m, a, b) = mirror(16, &power);
+    append_gens(&mut m, g, 0, 3).unwrap();
+    a.poke(3, &torn);
+    let mut m = Mirror::new(a.rebooted(), b.rebooted());
+    let mut next = entry(3, [0u8; 32], g);
+    append_root(&mut m, g, &mut next).unwrap();
+    assert_eq!(next.gen, 4);
+    assert_eq!(read_root_mirrored(&mut m, g).unwrap().unwrap().gen, 4);
 }

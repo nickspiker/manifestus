@@ -11,7 +11,7 @@ use crate::block::{Block, BlockDev, ZERO_BLOCK};
 use crate::error::{Error, Result};
 use crate::hamt::{DanglingPointer, Delta, Hamt, StalePointer};
 use crate::mirror::Mirror;
-use crate::ring::{any_sealed_block, append_root, read_root, read_root_mirrored, zero_ring, zero_ring_at, Ring, RootEntry, RootGeometry, SpineEntry, FENCE_K};
+use crate::ring::{any_sealed_block, append_root, read_root, read_root_mirrored, zero_ring, Ring, RootEntry, RootGeometry, SpineEntry, FENCE_K};
 use crate::tract::{Liveness, Tract};
 // `Box` imported by name: without the `std` feature (ferros builds manifestus no_std) there is no prelude to bring it in — lazy open's `Settling` box broke the kernel build (2026-10-25).
 use alloc::{boxed::Box, format, vec::Vec};
@@ -296,6 +296,8 @@ pub struct Vault<A: BlockDev, B: BlockDev> {
     live: LiveSet,
     /// Migrating profile (RING.md "Migrating Rings"): the newest root entry. None on the legacy/host layout (spine fixed at block 0, R = ∞).
     root: Option<RootEntry>,
+    /// What the last commit did about the spine's residence ([`Self::migration`]).
+    migration: Migration,
     /// What delete physically does (see [`crate::DeletePolicy`]) — a required open parameter, stored for the life of the handle.
     policy: crate::DeletePolicy,
     /// A reaped window awaiting its retiring commit: the cursor value the reap reached, held back from `tract.reap` until that commit's flush has landed.
@@ -389,6 +391,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             reap: 0,
             fence_limit: None,
             reserve_waived: false,
+            held: Vec::new(),
         };
         Ok(Self {
             ring,
@@ -396,6 +399,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             hamt: Hamt::empty(),
             live: LiveSet::default(),
             root: None,
+            migration: Migration::Fixed,
             policy,
             pending_reap: None,
             paying_stalled: false,
@@ -403,68 +407,100 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         })
     }
 
-    /// Open or genesis a MIGRATING vault (RING.md "Migrating Rings"): the root ring of `geometry` at block 0, a band of `residences` spine residences after it, tract beyond the band. The spine hops to the next residence every `residency` rotations. `geometry` is the board's value, needed at every open; resuming an existing vault ignores the other layout parameters, which its newest root entry carries.
+    /// Open or genesis a vault of the MIGRATING profile (RING.md "Migrating Rings"): the root ring of `geometry` at block 0 of each device and the tract right after it, the spine living in a run of the tract's own clean space (a residence) that the newest root entry names and moving to a fresh one every `residency` rotations (the owner, 2026-12-10: residences come from the tract, no band).
+    /// `geometry` is the board's value and is needed at every open. `ring_log2` and `residency` are used at genesis only: an existing vault's are in its newest root entry.
+    /// At genesis the spine's exponent must give at least FENCE_K slots, and where the erase block is more than a page (raw NAND) a residence must be a whole number of erase blocks and at least two, with the fence's look back clear of the block being erased.
     pub fn open_migrating(
         mut mirror: Mirror<A, B>,
         geometry: RootGeometry,
         ring_log2: u8,
-        residences: u64,
         residency: u64,
         now: i64,
         policy: crate::DeletePolicy,
     ) -> Result<Self> {
+        heal_root(&mut mirror, geometry)?;
         if let Some(root) = read_root_mirrored(&mut mirror, geometry)? {
-            return Self::resume_migrating(mirror, root, policy);
-        }
-        if Ring::bootstrap_n(&mut mirror)?.is_some() {
-            return Err(Error::Corrupt(
-                "legacy fixed-ring vault: cannot adopt the migrating layout in place".into(),
-            ));
-        }
-        {
-            let (a, b) = mirror.devices();
-            let mut found = false;
-            if let Some(a) = a {
-                found |= any_sealed_block(a)?;
+            // A genesis the power cut between its root entry and its first spine entry: the first root entry, its residence holding no entry, and nothing sealed anywhere past the root ring. Nothing was ever committed, so the genesis is made again. Anything sealed past the root ring is a real vault, opened (or refused) as one.
+            let unfinished = root.gen == 0 && root.was == root.at && {
+                let ring = Ring::open_at(mirror, root.ring_log2, root.at)?;
+                let empty = ring.head().is_none();
+                mirror = ring.into_mirror();
+                empty && !sealed_from(&mut mirror, geometry.pages())?
+            };
+            if !unfinished {
+                return Self::resume_migrating(mirror, root, None, policy);
             }
-            if let Some(b) = b {
-                found |= any_sealed_block(b)?;
+        } else {
+            if Ring::bootstrap_n(&mut mirror)?.is_some() {
+                return Err(Error::Corrupt(
+                    "legacy fixed-ring vault: cannot adopt the migrating layout in place".into(),
+                ));
             }
-            if found {
+            if sealed_from(&mut mirror, 0)? {
                 return Err(Error::Corrupt(
                     "sealed blocks exist but nothing bootstraps: real vault needing recovery — refusing to format".into(),
                 ));
             }
         }
-        if residences < 2 || residency == 0 {
-            return Err(Error::Corrupt("migrating layout needs ≥2 residences and residency ≥1".into()));
+        // WHY/PROOF: the exponent is the caller's and is shifted by; 0 is a ring of one slot (every commit would overwrite the head) and past 32 no device holds the ring.
+        if ring_log2 == 0 || ring_log2 > 32 {
+            return Err(Error::Corrupt(format!("spine ring exponent {ring_log2}")));
         }
         let n = 1u64 << ring_log2;
-        let tract_base = geometry.pages() + residences * n;
-        let total = mirror.block_count();
-        if total <= tract_base {
+        if residency == 0 {
+            return Err(Error::Corrupt("a residency of no rotations: the spine would move at every commit".into()));
+        }
+        // WHY/PROOF: the rollback fence reads the last FENCE_K entries; a ring of fewer slots has overwritten some of them, their budgets read as zero, and every append is refused.
+        if n < FENCE_K {
+            return Err(Error::Corrupt(format!("spine ring of {n} slots is shorter than the fence's look back of {FENCE_K}")));
+        }
+        // Raw NAND (an erase block of more than a page): a residence is erased an erase block at a time as the spine comes round (`Ring::append`), so it must be whole erase blocks, more than one (the block being erased never holds the head), and the erased block's entries must lie behind the fence's look back.
+        let block_pages = geometry.block_pages();
+        if block_pages > 1 && (n % block_pages != 0 || n == block_pages || n - block_pages < FENCE_K) {
             return Err(Error::Corrupt(format!(
-                "device too small: {total} blocks ≤ root + band {tract_base}"
+                "a residence of {n} blocks on erase blocks of {block_pages}: it must be a whole number of them, at least two, with {FENCE_K} entries clear of the one being erased"
             )));
         }
-        // The root ring's every erase block and the first residence erased, then the root entry naming it, then spine genesis.
+        let tract_base = geometry.pages();
+        let total = mirror.block_count();
+        // WHY/PROOF: the device's size is the embedder's; the tract must hold the first residence and at least a block beside it, and the subtraction below needs the root ring to fit.
+        if total <= tract_base || total - tract_base <= n {
+            return Err(Error::Corrupt(format!(
+                "device too small: {total} blocks for a root ring of {tract_base} and a residence of {n}"
+            )));
+        }
+        let tract_blocks = total - tract_base;
+        // The root ring's every erase block and the first residence (the tract's first blocks) erased; then the root entry naming the residence and the one reserved after it; then spine genesis.
         mirror.erase(0, geometry.pages())?;
-        zero_ring_at(&mut mirror, ring_log2, geometry.pages())?;
-        let root = RootEntry {
+        mirror.erase(tract_base, n)?;
+        let mut tract = Tract {
+            base: tract_base,
+            len: tract_blocks,
+            plow: 0,
+            reap: 0,
+            fence_limit: None,
+            reserve_waived: false,
+            held: alloc::vec![(0, n)],
+        };
+        let bounded = mirror.max_blocks() != u64::MAX;
+        let next = reserve_run(&tract, n, block_pages, residence_floor(&tract, bounded));
+        if let Some(s) = next {
+            tract.held.push((s, n));
+        }
+        let mut root = RootEntry {
             gen: 0,
             prev_hash: [0u8; 32],
             geometry,
             ring_log2,
-            at: geometry.pages(),
-            was: geometry.pages(),
+            at: tract_base,
+            was: tract_base,
+            next: next.map(|s| tract_base + s),
             since: 0,
-            residences,
             residency,
             eagle_time: now,
         };
-        append_root(&mut mirror, geometry, &root)?;
-        let mut ring = Ring::open_at(mirror, ring_log2, geometry.pages())?;
-        let tract_blocks = total - tract_base;
+        append_root(&mut mirror, geometry, &mut root)?;
+        let mut ring = Ring::open_residence(mirror, ring_log2, tract_base, geometry.block_pages_log2(), 0, None)?;
         let entry = SpineEntry {
             gen: 0,
             prev_hash: [0u8; 32],
@@ -478,20 +514,13 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             eagle_time: now,
         };
         ring.append(&entry)?;
-        let tract = Tract {
-            base: tract_base,
-            len: tract_blocks,
-            plow: 0,
-            reap: 0,
-            fence_limit: None,
-            reserve_waived: false,
-        };
         Ok(Self {
             ring,
             tract,
             hamt: Hamt::empty(),
             live: LiveSet::default(),
             root: Some(root),
+            migration: Migration::Resident,
             policy,
             pending_reap: None,
             paying_stalled: false,
@@ -516,29 +545,42 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     /// [`Self::open_repairing`] for a vault of the migrating profile, whose root ring's `geometry` the embedder gives as at every open.
     pub fn open_migrating_repairing(mut mirror: Mirror<A, B>, geometry: RootGeometry, now: i64, policy: crate::DeletePolicy) -> Result<(Self, RepairReport)> {
         let mut report = RepairReport::default();
+        heal_root(&mut mirror, geometry)?;
         let Some(root) = read_root_mirrored(&mut mirror, geometry)? else {
             return Err(Error::Corrupt("no root entry: not a vault of the migrating profile (repair needs an existing root)".into()));
         };
-        let mut ring = Ring::open_at(mirror, root.ring_log2, root.at)?;
-        if ring.head().is_none() && root.was != root.at {
-            let mirror = ring.into_mirror();
-            ring = Ring::open_at(mirror, root.ring_log2, root.was)?;
-        }
-        let tract_base = root.geometry.pages() + root.residences * (1u64 << root.ring_log2);
-        let mut vault = Self::resume_common_with(ring, tract_base, Some(root), Some(&mut report), policy)?;
+        let mut vault = Self::resume_migrating(mirror, root, Some(&mut report), policy)?;
         vault.commit(now)?;
         Ok((vault, report))
     }
 
-    /// Resume a migrating vault: spine at the root's current residence, falling back to the previous residence when the current one is empty (crash between the root update and the first commit at the new base — the A/B pattern).
-    fn resume_migrating(mirror: Mirror<A, B>, root: RootEntry, policy: crate::DeletePolicy) -> Result<Self> {
-        let mut ring = Ring::open_at(mirror, root.ring_log2, root.at)?;
-        if ring.head().is_none() && root.was != root.at {
+    /// Resume a migrating vault: the spine at the root's current residence, or, when that one holds no entry, at the one before (a crash between the root entry of a move and the first commit at the new residence: the A/B pattern).
+    /// In that second case the move is finished here: the new residence is erased again (a first commit torn there leaves a page that cannot be written twice on raw NAND) and the spine arrives in it, so the next commit lands where the root says the spine lives and the root is never left naming an empty residence.
+    fn resume_migrating(mirror: Mirror<A, B>, mut root: RootEntry, repair: Option<&mut RepairReport>, policy: crate::DeletePolicy) -> Result<Self> {
+        let erase = root.geometry.block_pages_log2();
+        let n = 1u64 << root.ring_log2;
+        let moved = root.was != root.at;
+        let mut ring = Ring::open_residence(mirror, root.ring_log2, root.at, erase, root.since, moved.then_some(root.was))?;
+        if ring.head().is_none() {
+            if !moved {
+                return Err(Error::Corrupt("the root names a residence that holds no spine entry, and none before it".into()));
+            }
+            // The residence being left served its residency, a whole rotation at least, before the move: every slot of it is written, and a full ring is searched from any slot.
             let mirror = ring.into_mirror();
-            ring = Ring::open_at(mirror, root.ring_log2, root.was)?;
+            ring = Ring::open_residence(mirror, root.ring_log2, root.was, erase, 0, None)?;
+            let Some(head_gen) = ring.head().map(|h| h.gen) else {
+                return Err(Error::Corrupt("neither residence the root names holds a spine entry".into()));
+            };
+            ring.mirror().erase(root.at, n)?;
+            // The root says which slot the new residence's entries begin at (`since`), and every later open searches from there. Where the head found is not the generation before it (the entry the move left as head was lost, and the search fell back further), the root is told before anything is written there.
+            if head_gen + 1 != root.since {
+                root = RootEntry { gen: root.gen + 1, prev_hash: root.body_hash(), since: head_gen + 1, ..root };
+                append_root(ring.mirror(), root.geometry, &mut root)?;
+            }
+            ring.arrive(root.at);
         }
-        let tract_base = root.geometry.pages() + root.residences * (1u64 << root.ring_log2);
-        Self::resume_common(ring, tract_base, Some(root), policy)
+        let tract_base = root.geometry.pages();
+        Self::resume_common_with(ring, tract_base, Some(root), repair, policy)
     }
 
     fn resume(mirror: Mirror<A, B>, ring_log2: u8, policy: crate::DeletePolicy) -> Result<Self> {
@@ -577,14 +619,20 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             .head()
             .ok_or_else(|| Error::Corrupt("bootstrap found entries but head search found none".into()))?
             .clone();
-        let tract = Tract {
+        let mut tract = Tract {
             base: tract_base,
             len: head.tract_blocks,
             plow: head.plow,
             reap: 0, // derived when the walk is done, once the live set is known
             fence_limit: None,
             reserve_waived: false,
+            held: Vec::new(),
         };
+        // Migrating profile: the spine's residences are runs of this tract, held before anything is appended.
+        if let Some(root) = &root {
+            tract.held = held_of(root, head.gen, tract_base, head.tract_blocks)?;
+        }
+        let migration = if root.is_some() { Migration::Resident } else { Migration::Fixed };
         // Host-only truncation guard: the device must hold the committed geometry. The fs is a witness, never the authority.
         // WHY/PROOF: `tract_blocks` is a field of the head entry; `tract_base + tract_blocks` wrapped for a value near u64::MAX and passed this guard, and the walk's bitset was then sized by the claim.
         let need = tract_base.checked_add(head.tract_blocks).ok_or_else(|| {
@@ -604,6 +652,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             hamt,
             live: LiveSet::default(),
             root,
+            migration,
             policy,
             pending_reap: None,
             paying_stalled: false,
@@ -692,9 +741,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         // WEDGE PROBE (field 2026-08-21/23/24): a head restored with less budget than one reap window + reserve is the fence deadlock arriving — nothing the ladders do can slide it. Rescue NOW, before any caller writes; best-effort, because a genuinely live-full tract must still open readable (the wedged field boxes served every boot load). NEVER on a migrating-era vault (root present): its legacy mixed layout derives near-zero clean space and looks wedge-shaped by definition — the migration sweep owns that state.
         let wedged = probe_allowed
             && !migrating
-            && v.tract.fence_limit.map_or(false, |l| {
-                l.saturating_sub(v.tract.plow) < v.reap_window() + 8
-            });
+            && v.tract.fence_room().is_some_and(|room| room < v.reap_window() + 8);
         if wedged {
             // Dead-heavy → the rescue reaps its way out; live-full (rescue says TractFull) → grow, the spine-only move no fence refuses. Best-effort both ways: a vault that can't heal still opens readable.
             if let Err(Error::TractFull) = v.rescue(rescue_now) {
@@ -1086,8 +1133,8 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             return Ok(false);
         }
         // The fence's room for the survivors, as reap_one_window_capped asks it.
-        if let Some(l) = self.tract.fence_limit {
-            if l.saturating_sub(self.tract.plow) < best + REAP_COMMIT_BLOCKS {
+        if let Some(room) = self.tract.fence_room() {
+            if room < best + REAP_COMMIT_BLOCKS {
                 return Ok(false);
             }
         }
@@ -1186,45 +1233,82 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         let fences = self.ring.recent_fences(FENCE_K)?;
         self.tract.fence_limit = fence_from(&fences);
 
-        // Migrating profile: hop to the next residence after `residency` rotations here.
-        if let Some(root) = &self.root {
-            let n_gens = root.residency << self.ring.ring_log2();
-            if entry.gen.saturating_sub(root.since) >= n_gens {
-                self.migrate_ring(now)?;
-            }
-        }
-        Ok(())
+        // Migrating profile: the residences' upkeep, and the move when the residency is served.
+        self.tend_residence(now)
     }
 
-    /// Move the spine to the next residence in the band (RING.md "Migrating Rings").
-    /// Ordering is the A/B pattern: zero the next residence, record the move in the root ring (current + previous), then let commits land at the new base — the generation chain rides across via prev_hash. Crash anywhere: boot scans `at`, falls back to `was`, and finds exactly one committed head.
-    fn migrate_ring(&mut self, now: i64) -> Result<()> {
-        let Some(root) = self.root.clone() else {
+    /// The migrating profile's upkeep, run after every commit has landed: hand the residence before this one back to the tract once the fence no longer reaches it, reserve the next residence if none is reserved, and move the spine when its residency is served.
+    ///
+    /// **Reserving.** A residence is a run of `1 << ring_log2` blocks of the tract's clean space, held so that the plow steps over it and the reap leaves it ([`Tract::held`]). It is taken from clean space under the fence limit ([`reserve_run`]): clean space holds nothing the head references, and space under the fence limit held nothing any of the last FENCE_K generations reference; nothing is ever appended into a held run, so no later generation references anything there either, and the run can be erased and written whenever the move comes, however much later.
+    /// The next residence is reserved when the spine arrives in the current one (and at genesis), and recorded in the same root entry, so a move never has to find a run. Where the tract has no room for one, the arrival stands with `next` absent, every later commit tries again, and a reservation made then is recorded by one root entry of its own.
+    ///
+    /// **Moving** (the A/B ordering): the new residence is erased whole; a root entry is appended naming it `at`, the one being left `was`, and the residence reserved after it `next`; commits then land at the new base, the chain of generations unbroken. A crash before the root entry leaves the old root, whose `next` (still held) was erased and nothing more. A crash after it and before the first commit there is found at the next open, which finishes the move (`resume_migrating`).
+    /// A move that comes due with no residence reserved and none to be had is put off: [`Migration::PutOff`], one event, the spine staying where it is and every commit still landing; never an error and never a half-made move.
+    ///
+    /// **Handing back, and the fence.** The residence being left holds the last FENCE_K generations' entries at the moment of the move, and the fence's promise is that those generations stay restorable: an entry is part of its generation. So the old residence stays held, exactly as a retired reap window stays unwritable, until FENCE_K generations have been committed at the new one (`was_held`); the first commit verifying there is not enough. From then every entry the look back reads lies in the new residence, the old one drops out of the held runs with no write at all, and it is ordinary tract space again: dead blocks the reap passes over if the reap has yet to reach it, clean space the plow writes into if it lies ahead of the plow. No root entry records the hand-back: at open the held runs are worked out from the newest root entry and the head's generation (`held_of`).
+    fn tend_residence(&mut self, now: i64) -> Result<()> {
+        let Some(mut root) = self.root.clone() else {
             return Ok(());
         };
+        let head_gen = self.ring.head().map_or(0, |h| h.gen);
         let n = 1u64 << root.ring_log2;
-        // Compute from where the ring ACTUALLY is (a crash-fallback session may still be at `was`), so the new entry's fallback pointer is always truthful.
-        let cur = self.ring.base();
-        let first = root.geometry.pages();
-        let idx = (cur - first) / n;
-        let next = first + ((idx + 1) % root.residences) * n;
-        zero_ring_at(self.ring.mirror(), root.ring_log2, next)?;
-        let head_gen = self.ring.head().map(|h| h.gen).unwrap_or(0);
-        let new_root = RootEntry {
+        let base = self.tract.base;
+        let block_pages = root.geometry.block_pages();
+        self.tract.held = held_of(&root, head_gen, base, self.tract.len)?;
+        // WHY/PROOF: `since` and `residency` are fields of a root entry, sealed by an unkeyed hash. A head below `since` (the entry it names was lost and the open fell back further) has served nothing here, and a residency whose slot count passes a u64 is never served; either is "not due", where the plain arithmetic would wrap.
+        let served = (head_gen + 1).checked_sub(root.since);
+        let due = match (served, root.residency.checked_mul(n)) {
+            (Some(served), Some(stay)) => served >= stay,
+            _ => false,
+        };
+        let floor = residence_floor(&self.tract, self.bounded());
+        let reserved = match root.next {
+            Some(x) => Some(x),
+            None => reserve_run(&self.tract, n, block_pages, floor).map(|s| base + s),
+        };
+        if !due {
+            if let (None, Some(x)) = (root.next, reserved) {
+                let mut found = RootEntry { gen: root.gen + 1, prev_hash: root.body_hash(), next: Some(x), eagle_time: now, ..root.clone() };
+                append_root(self.ring.mirror(), root.geometry, &mut found)?;
+                self.tract.held.push((x - base, n));
+                self.root = Some(found);
+            }
+            self.migration = Migration::Resident;
+            return Ok(());
+        }
+        let Some(to) = reserved else {
+            if self.migration != Migration::PutOff {
+                self.ring.mirror().emit(crate::events::StorageEvent::MigrationPutOff { generation: head_gen });
+            }
+            self.migration = Migration::PutOff;
+            return Ok(());
+        };
+        // The destination held before the one after it is looked for, so the two cannot be the same run.
+        if root.next.is_none() {
+            self.tract.held.push((to - base, n));
+        }
+        let from = self.ring.base();
+        // The residence being left joins the held runs now, so the one reserved ahead cannot be taken from it; the one before it is released by the root entry below, and may be.
+        let next = reserve_run(&self.tract, n, block_pages, floor).map(|s| base + s);
+        self.ring.mirror().erase(to, n)?;
+        root = RootEntry {
             gen: root.gen + 1,
             prev_hash: root.body_hash(),
             geometry: root.geometry,
             ring_log2: root.ring_log2,
-            at: next,
-            was: cur,
+            at: to,
+            was: from,
+            next,
             since: head_gen + 1,
-            residences: root.residences,
             residency: root.residency,
             eagle_time: now,
         };
-        append_root(self.ring.mirror(), root.geometry, &new_root)?;
-        self.ring.set_base(next);
-        self.root = Some(new_root);
+        append_root(self.ring.mirror(), root.geometry, &mut root)?;
+        self.ring.arrive(to);
+        self.tract.held = held_of(&root, head_gen, base, self.tract.len)?;
+        self.root = Some(root);
+        self.migration = Migration::Moved { from, to };
+        self.ring.mirror().emit(crate::events::StorageEvent::SpineMoved { from, to });
         Ok(())
     }
 
@@ -1277,9 +1361,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             if occupied == 0 {
                 break;
             }
-            let comfortable = self.tract.fence_limit.map_or(true, |l| {
-                l.saturating_sub(self.tract.plow) >= self.reap_window() + reserve * 2
-            });
+            let comfortable = self.tract.fence_room().map_or(true, |room| room >= self.reap_window() + reserve * 2);
             if comfortable && windows > 0 {
                 break;
             }
@@ -1378,7 +1460,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             return Ok(false);
         }
         // Fence room for the survivor appends; slide the window first if it is tight.
-        let budget = |t: &Tract| t.fence_limit.map(|l| l.saturating_sub(t.plow));
+        let budget = |t: &Tract| t.fence_room();
         if let Some(b) = budget(&self.tract) {
             if b < w + reserve {
                 self.commit(now)?;
@@ -1487,7 +1569,22 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         self.tract.len
     }
 
-    /// Where the tract starts on the device: past the root slots and the ring's band. The device's committed extent is `tract_base() + tract_blocks()`, the point a device that grows itself zeroes from (ferros's vault process: its window is larger than its first extent).
+    /// What the last commit did about the spine's residence: [`Migration::Fixed`] on the host profile; on the migrating one whether the spine stayed, moved, or had a due move put off for want of a residence.
+    pub fn migration(&self) -> Migration {
+        self.migration
+    }
+
+    /// The newest root entry (migrating profile): where the spine lives, lived, and goes next. None on the host profile.
+    pub fn root(&self) -> Option<&RootEntry> {
+        self.root.as_ref()
+    }
+
+    /// The runs of the tract held for the spine's residences, as (tract position, blocks): what the plow steps over and the reap leaves. Empty on the host profile.
+    pub fn held_runs(&self) -> &[(u64, u64)] {
+        &self.tract.held
+    }
+
+    /// Where the tract starts on the device: past the spine ring on the host profile, right after the root ring on the migrating one (whose spine lives inside the tract). The device's committed extent is `tract_base() + tract_blocks()`, the point a device that grows itself zeroes from (ferros's vault process: its window is larger than its first extent).
     pub fn tract_base(&self) -> u64 {
         self.tract.base
     }
@@ -1505,6 +1602,172 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     pub fn degraded(&mut self) -> bool {
         self.ring.mirror().degraded()
     }
+}
+
+/// What the last commit did about the spine's residence ([`Vault::migration`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Migration {
+    /// The host profile: the spine is fixed at block 0 and never moves.
+    Fixed,
+    /// The spine has more of its residency to serve where it is.
+    Resident,
+    /// The spine moved at this commit, between these residences (their first blocks on the device).
+    Moved { from: u64, to: u64 },
+    /// A move is due and was put off: no residence is reserved and the tract has no clean run for one. The spine stays where it is, every commit still lands, and each later commit tries again (deleting, or growing the tract, makes the room).
+    PutOff,
+}
+
+/// Whether the residence before the current one is still held: until FENCE_K generations have been committed at the current one, the fence's look back reads entries there (`Vault::tend_residence`, "Handing back").
+fn was_held(head_gen: u64, since: u64) -> bool {
+    // A head below `since` is the fallback open's: the spine has yet to commit at the new residence at all.
+    head_gen < since || head_gen - since + 1 < FENCE_K
+}
+
+/// The held runs of the tract (tract positions) that a root entry and the head's generation imply: the current residence, the one reserved ahead, and the one before while the fence still reaches it.
+/// Each is held to the tract: the root entry's blocks are read off the device.
+fn held_of(root: &RootEntry, head_gen: u64, tract_base: u64, tract_len: u64) -> Result<Vec<(u64, u64)>> {
+    let n = 1u64 << root.ring_log2;
+    let block_pages = root.geometry.block_pages();
+    let mut held: Vec<(u64, u64)> = Vec::new();
+    let was = (root.was != root.at && was_held(head_gen, root.since)).then_some(root.was);
+    // WHY/PROOF: the spine's move erases the residence `next` names. A crafted root whose `next` is the residence the spine lives in, or the one before while the fence still reads it, would have the move erase live spine entries; a sound root never says so (`reserve_run` takes no held block).
+    if root.next == Some(root.at) || (was.is_some() && root.next == was) {
+        return Err(Error::Corrupt("the root reserves a residence the spine still needs".into()));
+    }
+    for at in [Some(root.at), root.next, was].into_iter().flatten() {
+        // WHY/PROOF: a root entry's seal is an unkeyed hash, so its blocks can be crafted: one below the tract is the root ring itself, one past the tract's end is another region's blocks, and one off an erase block's edge would have a neighbour's pages erased with it. The subtraction form forms no sum that can wrap.
+        if at < tract_base || (at - tract_base) % block_pages != 0 || at - tract_base >= tract_len || tract_len - (at - tract_base) < n {
+            return Err(Error::Corrupt(format!("the root names a residence at block {at}, outside a tract of {tract_len} blocks from {tract_base}")));
+        }
+        let s = at - tract_base;
+        // WHY/PROOF: two residences that overlap would have the spine's move erase the entries it is moving from; a sound root never names such a pair (`reserve_run` takes no held block).
+        if held.iter().any(|&(h, _)| h != s && h.abs_diff(s) < n) {
+            return Err(Error::Corrupt(format!("the root names overlapping residences at block {at}")));
+        }
+        if !held.iter().any(|&(h, _)| h == s) {
+            held.push((s, n));
+        }
+    }
+    Ok(held)
+}
+
+/// The clean blocks a reservation leaves: a reap window and its retiring commit's blocks, and on a device of a fixed size the put reserve with them (the deletes' room). Under that, the tract is too full to give a residence away.
+fn residence_floor(tract: &Tract, bounded: bool) -> u64 {
+    // The max is the reap window's own floor (`Vault::reap_window`), repeated so the two agree: not a clamp on a computed value.
+    let window = (tract.len >> 6).max(REAP_WINDOW_MIN);
+    window + REAP_COMMIT_BLOCKS + if bounded { tract.put_reserve() } else { 0 }
+}
+
+/// A run of `n` blocks for a residence, as a tract position: the first run at or after the plow that starts on an erase block's edge (`align` pages; the tract's base is such an edge), does not pass the tract's end, takes no held block, and lies wholly in clean space under the fence limit, leaving `keep_clean` clean blocks beside it. None when there is no such run.
+/// Why clean space under the fence: see `Vault::tend_residence`, "Reserving".
+fn reserve_run(tract: &Tract, n: u64, align: u64, keep_clean: u64) -> Option<u64> {
+    if tract.clean_blocks() < n + keep_clean {
+        return None;
+    }
+    let gross = tract.len - (tract.plow - tract.reap);
+    // The stretch from the plow a residence may lie in: the clean space, and no further than the fence limit (a plow already at or past the limit has none).
+    // WHY the min: a residence must satisfy two limits at once, the clean space and the fence, and the smaller is the one that binds.
+    // WHY the saturating_sub: the limit can lie behind the plow (see `Tract::fence_room`), and the stretch is then empty.
+    // PROOF: a wrapped difference would be a huge stretch, and a residence would be erased over blocks the last K generations still name: a rollback to one of them would read zeros.
+    let avail = match tract.fence_limit {
+        Some(l) => gross.min(l.saturating_sub(tract.plow)),
+        None => gross,
+    };
+    let edge = |x: u64| x.div_ceil(align) * align;
+    let p = tract.plow % tract.len;
+    let mut s = edge(p);
+    let mut wrapped = false;
+    // It ends: a pass either goes round the tract's end (once) or moves `s` past a held run, of which there are a few.
+    loop {
+        if s + n > tract.len {
+            if wrapped {
+                return None;
+            }
+            wrapped = true;
+            s = 0;
+            continue;
+        }
+        if let Some(&(h, hn)) = tract.held.iter().find(|&&(h, hn)| s < h + hn && h < s + n) {
+            s = edge(h + hn);
+            continue;
+        }
+        // The run's distance from the plow, the way the plow travels.
+        let d = if wrapped { tract.len - p + s } else { s - p };
+        return (d + n <= avail).then_some(s);
+    }
+}
+
+/// Whether any block from `from` on, on either copy, is a sealed document: the genesis rule's whole-device scan, past the blocks a caller knows about.
+fn sealed_from<A: BlockDev, B: BlockDev>(mirror: &mut Mirror<A, B>, from: u64) -> Result<bool> {
+    fn scan<D: BlockDev>(dev: &mut D, from: u64) -> Result<bool> {
+        let mut buf = ZERO_BLOCK;
+        for lba in from..dev.block_count() {
+            dev.read(lba, &mut buf)?;
+            if crate::ring::block_is_sealed(&buf) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    let (a, b) = mirror.devices();
+    let mut found = false;
+    if let Some(a) = a {
+        found |= scan(a, from)?;
+    }
+    if let Some(b) = b {
+        found |= scan(b, from)?;
+    }
+    Ok(found)
+}
+
+/// The root ring's two copies brought level before an open reads them: where one copy's newest entry is older than the other's (an append that reached one copy before a power cut, or a copy that sat out a session), the older copy's ring is made the newer one's, an erase block at a time.
+/// Left alone, the lagging copy keeps a page it never wrote in the middle of its ring, later appends land past it on both copies, and the binary search of that copy alone stops at the gap: an old root, naming a residence long handed back.
+fn heal_root<A: BlockDev, B: BlockDev>(mirror: &mut Mirror<A, B>, geometry: RootGeometry) -> Result<()> {
+    let (Some(a), Some(b)) = mirror.devices() else {
+        return Ok(());
+    };
+    let (ga, gb) = (read_root(a, geometry)?.map(|e| e.gen), read_root(b, geometry)?.map(|e| e.gen));
+    if ga > gb {
+        copy_ring(a, b, 0, geometry.pages(), geometry.block_pages())?;
+    } else if gb > ga {
+        copy_ring(b, a, 0, geometry.pages(), geometry.block_pages())?;
+    }
+    Ok(())
+}
+
+/// `count` blocks of a ring from `base` made on `dst` what they are on `src`, write-verified, an erase block (`block_pages` pages) at a time. Returns the blocks written.
+/// Where a page rewrites in place (`block_pages` of 1) each differing block is written over. Otherwise an erase block with any page that differs is erased on `dst` and the pages `src` has written are written in order: a page cannot be programmed twice on the flash such a ring is shaped for.
+fn copy_ring<S: BlockDev, D: BlockDev>(src: &mut S, dst: &mut D, base: u64, count: u64, block_pages: u64) -> Result<u64> {
+    let (mut sbuf, mut dbuf) = (ZERO_BLOCK, ZERO_BLOCK);
+    let mut copied = 0;
+    let mut block = base;
+    while block < base + count {
+        let mut differs = false;
+        for at in block..block + block_pages {
+            src.read(at, &mut sbuf)?;
+            dst.read(at, &mut dbuf)?;
+            if sbuf != dbuf {
+                differs = true;
+                if block_pages == 1 {
+                    write_verified_one(dst, at, &sbuf)?;
+                    copied += 1;
+                }
+            }
+        }
+        if differs && block_pages > 1 {
+            dst.erase(block, block_pages)?;
+            dst.flush()?;
+            for at in block..block + block_pages {
+                src.read(at, &mut sbuf)?;
+                if sbuf != ZERO_BLOCK {
+                    write_verified_one(dst, at, &sbuf)?;
+                    copied += 1;
+                }
+            }
+        }
+        block += block_pages;
+    }
+    Ok(copied)
 }
 
 /// min over the window of each generation's fence budget (reap_i + tract_blocks_i):
@@ -1566,8 +1829,8 @@ struct DeviceLayout {
     tract_base: u64,
     /// The spine's exponent: the caller's on the host profile, the root entry's on the migrating one.
     ring_log2: u8,
-    /// The root ring's geometry on the migrating profile.
-    root: Option<RootGeometry>,
+    /// The device's newest root entry on the migrating profile.
+    root: Option<RootEntry>,
 }
 
 /// Resolve a single device's layout: root entry (migrating profile, active residence decided by which base actually holds the higher committed generation) or legacy fixed ring at block 0.
@@ -1580,16 +1843,16 @@ fn resolve_layout<D: BlockDev>(dev: &mut D, ring_log2: u8, geometry: Option<Root
     if let Some(root) = root {
         let n = 1u64 << root.ring_log2;
         let ring_log2 = root.ring_log2;
-        let band = root.geometry.pages() + root.residences * n;
+        // The residence the root names, or the one before when that one holds no entry (a move whose first commit never landed): the open's own rule. A residence handed back long ago may still hold its old entries, so the higher generation alone would not do.
         let (gen_at, slot_at) = best_gen(dev, n, ring_log2, root.at)?;
-        let (gen_was, slot_was) = best_gen(dev, n, ring_log2, root.was)?;
-        let (gen, slot, base) = if gen_at >= gen_was {
+        let (gen, slot, base) = if gen_at.is_some() || root.was == root.at {
             (gen_at, slot_at, root.at)
         } else {
+            let (gen_was, slot_was) = best_gen(dev, n, ring_log2, root.was)?;
             (gen_was, slot_was, root.was)
         };
         return Ok((
-            DeviceLayout { spine_base: base, tract_base: band, ring_log2, root: Some(root.geometry) },
+            DeviceLayout { spine_base: base, tract_base: root.geometry.pages(), ring_log2, root: Some(root) },
             gen,
             slot,
         ));
@@ -1635,7 +1898,9 @@ fn replicate_reporting<A: BlockDev, B: BlockDev>(
     let (lb, gen_b, slot_b) = resolve_layout(b, ring_log2, geometry)?;
 
     // CONVERGED FAST PATH (2026-09-10, photon on Android: the live walk below read every live block of BOTH mirrors at every open — 72 MB a side, five seconds on the screen thread, Android's ANR threshold to the second). Same generation in the same slot of the same residence, byte-identical head block (it carries the Merkle root, so a same-gen split brain reads as different) and equal extents ⇒ the committed state is the same on both sides, and every live block reached both devices before that head was committed (a secondary that failed a data write is dropped for the session and never receives the commit, so its generation lags and the walk runs). Nothing to reconcile.
-    if gen_a.is_some() && gen_a == gen_b && slot_a == slot_b && la.spine_base == lb.spine_base && a.block_count() == b.block_count() {
+    // The newest root entry of each side (None on the host profile): a side one root entry behind is not converged, whatever its spine says.
+    let (root_a, root_b) = (la.root.as_ref().map(|r| r.gen), lb.root.as_ref().map(|r| r.gen));
+    if gen_a.is_some() && gen_a == gen_b && slot_a == slot_b && la.spine_base == lb.spine_base && root_a == root_b && a.block_count() == b.block_count() {
         let (mut ha, mut hb) = (ZERO_BLOCK, ZERO_BLOCK);
         a.read(la.spine_base + slot_a, &mut ha)?;
         b.read(lb.spine_base + slot_b, &mut hb)?;
@@ -1644,7 +1909,8 @@ fn replicate_reporting<A: BlockDev, B: BlockDev>(
         }
     }
 
-    let sides = ReplicaSides { gen_a, gen_b, blocks_a: a.block_count(), blocks_b: b.block_count(), a_into_b: gen_a >= gen_b };
+    // The winner: the higher spine generation, and between equal ones the newer root entry (always equal on the host profile, where the first device wins a tie as before).
+    let sides = ReplicaSides { gen_a, gen_b, blocks_a: a.block_count(), blocks_b: b.block_count(), a_into_b: (gen_a, root_a) >= (gen_b, root_b) };
     let copied = if sides.a_into_b { replicate_into(a, b, ring_log2, geometry)? } else { replicate_into(b, a, ring_log2, geometry)? };
     Ok((copied, Some(sides)))
 }
@@ -1675,51 +1941,33 @@ fn replicate_into<S: BlockDev, D: BlockDev>(
     geometry: Option<RootGeometry>,
 ) -> Result<Replicated> {
     let mut out = Replicated::default();
-    let mut sbuf = ZERO_BLOCK;
-    let mut dbuf = ZERO_BLOCK;
 
     // Geometry first: a winner that grew while the loser was absent (crash between device grows, or a mid-session drop) is larger — extend the loser before comparing blocks. Zeros beyond the loser's old end are unclaimed space, harmless if we crash after this.
     if dst.block_count() < src.block_count() {
         dst.grow(src.block_count())?;
     }
 
-    let (layout, _, _) = resolve_layout(src, ring_log2, geometry)?;
+    let (layout, head_gen, _) = resolve_layout(src, ring_log2, geometry)?;
+    // Asked for the migrating profile and the winner has no root entry: neither side holds such a vault, and there is nothing to make the same.
+    if geometry.is_some() && layout.root.is_none() {
+        return Ok(out);
+    }
     let ring_log2 = layout.ring_log2;
     let n = 1u64 << ring_log2;
+    let block_pages = layout.root.as_ref().map_or(1, |r| r.geometry.block_pages());
 
-    // Root ring (migrating profile): an erase block at a time. A block with any page that differs is erased on the loser and the winner's written pages copied in order, write-verified: a page cannot be rewritten in place on the flash this ring is shaped for.
-    if let Some(g) = layout.root {
-        let mut block = 0;
-        while block < g.pages() {
-            let mut differs = false;
-            for slot in block..block + g.block_pages() {
-                src.read(slot, &mut sbuf)?;
-                dst.read(slot, &mut dbuf)?;
-                differs |= sbuf != dbuf;
-            }
-            if differs {
-                dst.erase(block, g.block_pages())?;
-                dst.flush()?;
-                for slot in block..block + g.block_pages() {
-                    src.read(slot, &mut sbuf)?;
-                    if sbuf != ZERO_BLOCK {
-                        write_verified_one(dst, slot, &sbuf)?;
-                        out.spine_copied += 1;
-                    }
-                }
-            }
-            block += g.block_pages();
-        }
+    // Root ring (migrating profile), then the spine: every slot of the ACTIVE residence where the bytes differ, write-verified (`copy_ring`: on the host profile a differing slot written over, as ever).
+    if let Some(root) = &layout.root {
+        out.spine_copied += copy_ring(src, dst, 0, root.geometry.pages(), block_pages)?;
     }
-
-    // Spine: every slot of the ACTIVE residence where the bytes differ, write-verified.
-    for slot in 0..n {
-        let addr = layout.spine_base + slot;
-        src.read(addr, &mut sbuf)?;
-        dst.read(addr, &mut dbuf)?;
-        if sbuf != dbuf {
-            write_verified_one(dst, addr, &sbuf)?;
-            out.spine_copied += 1;
+    out.spine_copied += copy_ring(src, dst, layout.spine_base, n, block_pages)?;
+    // The other residence the root names, while it matters: the new one a move erased and has yet to commit in (the loser's must be as empty), and the one before while the fence's look back still reads entries there.
+    if let Some(root) = &layout.root {
+        if root.at != layout.spine_base {
+            out.spine_copied += copy_ring(src, dst, root.at, n, block_pages)?;
+        }
+        if root.was != layout.spine_base && head_gen.is_some_and(|g| was_held(g, root.since)) {
+            out.spine_copied += copy_ring(src, dst, root.was, n, block_pages)?;
         }
     }
 
@@ -1747,6 +1995,7 @@ fn replicate_into<S: BlockDev, D: BlockDev>(
             reap: head.reap.unwrap_or(head.plow),
             fence_limit: None,
             reserve_waived: false,
+            held: Vec::new(),
         };
         let mut hamt = Hamt::from_root(head.hamt_hash, head.hamt_lba);
         // The tree walk: the index's own blocks read, the values' furrows and extent runs by position, unread — the compare below reads every one of them on both sides anyway (2026-10-25: walk_live read every data block of the winner a block at a time first, and a diverged desktop vault took 42 s to open).
@@ -1825,4 +2074,77 @@ fn write_verified_one<D: BlockDev>(dev: &mut D, lba: u64, buf: &crate::block::Bl
         }
     }
     Err(Error::Verify(lba))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEN: u64 = 1 << 10;
+    const N: u64 = 1 << 4;
+
+    fn tract(plow: u64, reap: u64) -> Tract {
+        Tract { base: 0, len: LEN, plow, reap, fence_limit: None, reserve_waived: false, held: Vec::new() }
+    }
+
+    /// A residence is reserved at the first erase block edge at or after the plow.
+    #[test]
+    fn reserve_run_starts_on_an_edge() {
+        assert_eq!(reserve_run(&tract(0, 0), N, 1, 0), Some(0));
+        assert_eq!(reserve_run(&tract(5, 0), N, 1, 0), Some(5));
+        assert_eq!(reserve_run(&tract(5, 0), N, 4, 0), Some(8));
+        assert_eq!(reserve_run(&tract(8, 0), N, 4, 0), Some(8));
+        // A lap on, the position is what counts.
+        assert_eq!(reserve_run(&tract(LEN + 5, LEN), N, 4, 0), Some(8));
+    }
+
+    /// It steps over a held run, to the next edge after it.
+    #[test]
+    fn reserve_run_steps_over_held_runs() {
+        let mut t = tract(5, 0);
+        t.held = alloc::vec![(8, N)];
+        assert_eq!(reserve_run(&t, N, 4, 0), Some(24));
+        t.held = alloc::vec![(8, N), (26, N)];
+        assert_eq!(reserve_run(&t, N, 4, 0), Some(44));
+        // A held run that only touches the candidate's last block still turns it away.
+        t.held = alloc::vec![(23, 3)];
+        assert_eq!(reserve_run(&t, N, 4, 0), Some(28));
+    }
+
+    /// A run never passes the tract's end: it goes round to the start, where that is clean.
+    #[test]
+    fn reserve_run_goes_round_the_end() {
+        // Live content from 200 before the end to 8 before it: the clean space is the last 8 blocks and everything before the reap.
+        let t = tract(LEN - 8, LEN - 200);
+        assert_eq!(reserve_run(&t, N, 1, 0), Some(0));
+        // With nothing clean at the start there is no run: the last 8 blocks cannot hold one.
+        let t = tract(LEN - 8, 0);
+        assert_eq!(reserve_run(&t, N, 1, 0), None);
+        // A run that would reach round into live content is refused.
+        let t = tract(LEN + LEN - 8, LEN + 10);
+        assert_eq!(reserve_run(&t, N, 1, 0), None);
+        let t = tract(LEN + LEN - 8, LEN + N);
+        assert_eq!(reserve_run(&t, N, 1, 0), Some(0));
+    }
+
+    /// It lies under the fence limit, and leaves the clean blocks asked for.
+    #[test]
+    fn reserve_run_keeps_the_fence_and_the_floor() {
+        let mut t = tract(100, 0);
+        t.fence_limit = Some(100 + N - 1);
+        assert_eq!(reserve_run(&t, N, 1, 0), None);
+        t.fence_limit = Some(100 + N);
+        assert_eq!(reserve_run(&t, N, 1, 0), Some(100));
+        // An edge further on needs the limit further on.
+        assert_eq!(reserve_run(&t, N, 8, 0), None);
+        t.fence_limit = Some(104 + N);
+        assert_eq!(reserve_run(&t, N, 8, 0), Some(104));
+        // A limit behind the plow gives no room at all.
+        t.fence_limit = Some(90);
+        assert_eq!(reserve_run(&t, N, 1, 0), None);
+        // The floor: the clean space must hold the run and what is to stay clean.
+        let t = tract(LEN - 40, 0);
+        assert_eq!(reserve_run(&t, N, 1, 24), Some(LEN - 40));
+        assert_eq!(reserve_run(&t, N, 1, 25), None);
+    }
 }

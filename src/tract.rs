@@ -77,9 +77,56 @@ pub struct Tract {
     pub fence_limit: Option<u64>,
     /// Whether the put reserve is waived (`Vault::with_reserve_waived`): while a removal writes its index and lists, which the reserve is there for (ferros's Pro, 2026-11-23: the hold's remove deleted a still's body and then could not rewrite the page its card was on).
     pub reserve_waived: bool,
+    /// Runs of the tract the plow never writes and the reap never moves, as (first position, blocks): the spine's residences on the migrating profile (the one it lives in, the one before while the rollback fence still covers entries there, the one reserved ahead; RING.md "Migrating Rings", the owner 2026-12-10: residences come from the tract's own clean space, no band).
+    /// None wraps the tract's end and no two overlap (the vault reserves them so). Empty on the host profile, where everything below reduces to what it was.
+    /// A held block is in no live set, so the reap's classification passes over it as it passes over garbage; the plow steps over it where an append meets it ([`Self::append_with`]).
+    pub held: Vec<(u64, u64)>,
 }
 
 impl Tract {
+    /// Whether a tract position lies in a held run.
+    pub fn is_held(&self, pos: u64) -> bool {
+        self.held.iter().any(|&(s, n)| pos >= s && pos - s < n)
+    }
+
+    /// How many of the `count` positions from the monotone cursor `from` onward are held.
+    pub fn held_in(&self, from: u64, count: u64) -> u64 {
+        if self.held.is_empty() {
+            return 0;
+        }
+        // A lap or more passes every position, so every held block: the answer for a whole lap, not a limit on the caller (the cursors keep clean space and fence room within one lap).
+        if count >= self.len {
+            return self.held.iter().map(|&(_, n)| n).sum();
+        }
+        let p = from % self.len;
+        // The positions as one stretch, or two where they pass the tract's end.
+        // WHY the min and the saturating_sub: they are the split of a stretch that wraps, not guards. `p < len` and `count < len`, so `p + count < 2 * len`: the first part ends at the tract's end or sooner, and the second is what is left past it, nothing when the stretch does not reach the end.
+        // PROOF: without them a stretch that wraps would be counted against positions past the tract's end, which no held run names, and the held blocks at the tract's start would be missed: the plow would then be let onto a reserved residence.
+        // WHY the max and min below: the overlap of two intervals is [max of the starts, min of the ends), empty when that is not an interval.
+        let first = (p, (p + count).min(self.len));
+        let second = (0, (p + count).saturating_sub(self.len));
+        let mut total = 0;
+        for &(s, n) in &self.held {
+            for (lo, hi) in [first, second] {
+                let (a, b) = (lo.max(s), hi.min(s + n));
+                if a < b {
+                    total += b - a;
+                }
+            }
+        }
+        total
+    }
+
+    /// The fence's room for appends: the blocks from the plow to the fence limit that an append can take (held ones stepped over). None while unfenced.
+    pub fn fence_room(&self) -> Option<u64> {
+        // WHY saturating_sub: a plow at or past the limit has no room, and the answer is then zero.
+        // PROOF: the limit is the least `reap + len` of the last K generations and a grow or a rebuild can leave it behind the plow (`append_with` refuses appends there with TractFull by the same comparison); a plain subtraction would wrap to a huge room and let an append overwrite blocks the rollback targets still name.
+        self.fence_limit.map(|l| {
+            let gross = l.saturating_sub(self.plow);
+            gross - self.held_in(self.plow, gross)
+        })
+    }
+
     pub fn position(&self) -> u64 {
         self.plow % self.len
     }
@@ -88,9 +135,10 @@ impl Tract {
         self.plow / self.len
     }
 
-    /// Blocks of clean space (no live content, appendable modulo the fence).
+    /// Blocks of clean space (no live content, appendable modulo the fence): the stretch from the plow round to the reap, less the held blocks in it, which no append takes.
     pub fn clean_blocks(&self) -> u64 {
-        self.len - (self.plow - self.reap)
+        let gross = self.len - (self.plow - self.reap);
+        gross - self.held_in(self.plow, gross)
     }
 
     /// Clean blocks a value's own blocks (its furrows and leaf, a lone value) may never take on a device of a fixed size: a sixteenth of the tract (ferros's Pro, 2026-11-23: a vault filled to its last block refused every write, its deletes too). The index's flush, the spine, a delete and the reap's survivors may use it, so a full vault can always remove what it holds and reap the space back. A sixteenth, measured (tests/full.rs `deletes_in_a_dense_full_vault`, devices of 2^14 to 2^16 blocks): the reap that turns removals back into room walks the ring from its head, moving every live block between it and the freed ones, and each move rewrites index blocks of its owner; at a sixty-fourth the removals' own index paths and those moves ran the room out before the freed blocks were reached, at a sixteenth they never came near it.
@@ -121,27 +169,41 @@ impl Tract {
         if n > self.clean_blocks() {
             return Err(Error::TractFull);
         }
+        // The stretch of the tract the append covers: its `n` blocks and the held blocks it steps over (a spine residence in its path). With nothing held it is `n`.
+        // It ends: `n` is at most the clean blocks that are not held (the check above), so each pass's stretch stays within the clean space, and a stretch only grows from pass to pass.
+        let mut span = n;
+        loop {
+            let over = self.held_in(self.plow, span);
+            if span - over == n {
+                break;
+            }
+            span = n + over;
+        }
         if let Some(limit) = self.fence_limit {
-            if self.plow + n > limit {
+            if self.plow + span > limit {
                 return Err(Error::Fenced(self.plow));
             }
         }
         // THE LAP GUARD (field 2026-09-03: Leviathan's 43 danglings, no bad byte anywhere — the pointers were wrong, and blind appends turned wrong pointers into destroyed values). The clean invariant says no live block sits in [plow, reap+len); every historical loss class (missed repoint, cursor desync, pre-fix tombstone reuse) ends with exactly that broken, and the append is the moment breakage becomes loss. One map lookup per block makes lapping physically impossible: refuse before writing, emit so the embedder's log names the averted lap, and surface TractFull — the caller's ladder grows, the grow barrier realigns cursors onto provably live-free space, and the referenced bytes survive untouched.
-        for i in 0..n {
+        let mut placed: Vec<u64> = Vec::with_capacity(n as usize);
+        for i in 0..span {
             let pos = (self.plow + i) % self.len;
+            if self.is_held(pos) {
+                continue;
+            }
             if live.is_referenced(pos) {
                 mirror.emit(crate::events::StorageEvent::LiveLapAverted { lba: pos });
                 return Err(Error::TractFull);
             }
+            placed.push(pos);
         }
         // Staged, not written: the commit that will reference these writes them out first (Mirror::stage / drain).
         mirror.reserve_staged(n as usize);
-        for i in 0..n {
-            let b = make(i);
-            mirror.stage_one(self.base + (self.plow + i) % self.len, &b);
+        for (i, &pos) in placed.iter().enumerate() {
+            let b = make(i as u64);
+            mirror.stage_one(self.base + pos, &b);
         }
-        let placed = (0..n).map(|i| (self.plow + i) % self.len).collect();
-        self.plow += n;
+        self.plow += span;
         Ok(placed)
     }
 

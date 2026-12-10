@@ -21,6 +21,10 @@ pub enum StorageEvent {
     ReapWindow { scanned: u64, live: u64, moved: u64 },
     /// An append was about to overwrite a block the committed index still references — the lap guard refused before a byte was written (the 43-dangling class, caught pre-loss). The clean invariant was already broken upstream when this fires; the refusal preserves the value, this event is the confession.
     LiveLapAverted { lba: u64 },
+    /// The spine moved to a fresh residence (migrating profile). (from, to: first blocks on the device)
+    SpineMoved { from: u64, to: u64 },
+    /// The spine's move came due with no residence reserved and no clean run in the tract for one: put off, the spine staying where it is. Emitted once per stretch of commits that put it off. (the head's generation)
+    MigrationPutOff { generation: u64 },
 }
 
 /// The injected sink. Implementations must be cheap and non-blocking from the engine's point of view — buffering and durability are the embedder's problem, not the engine's.

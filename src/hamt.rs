@@ -1873,7 +1873,7 @@ mod tests {
 
     fn mem() -> (Mirror<MemDev, MemDev>, Tract) {
         let m = Mirror::from_parts(Some(MemDev(alloc::vec![ZERO_BLOCK; TRACT as usize])), None).unwrap();
-        (m, Tract { base: 0, len: TRACT, plow: TRACT, reap: 0, fence_limit: None, reserve_waived: false })
+        (m, Tract { base: 0, len: TRACT, plow: TRACT, reap: 0, fence_limit: None, reserve_waived: false, held: Vec::new() })
     }
 
     /// Writes a crafted block at tract position `lba` and returns its seal, the pointer an index would carry.
