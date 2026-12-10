@@ -215,7 +215,7 @@ A vault opens from whatever it finds: an existing spine resumes at its committed
 
 Beside the three operations:
 
-- `Vault::open_lazy` returns after the head search and serves reads at once; the walk that finds what is live is the caller's to step (`settle_step`), and every write finishes it first.
+- `Vault::open_lazy` returns after the head search and serves reads at once; the walk that finds what is live is the caller's to step (`settle_step`), and every write finishes it first. `Vault::open_migrating_lazy` is the same for the migrating profile: the root ring, the head, an unfinished move and the held residences are dealt with before it returns, the walk after. A step the walk refuses (a torn block behind a committed pointer) leaves the walk as it was, so it refuses again however often it is asked and no write is taken.
 - `put_batch` and `apply_batch` (puts and deletes together) land many keys in one commit.
 - `locate` gives a value's index walk apart from its furrows' checks, so a reader may check the furrows on other threads; `locate_many` and `read_tract_many` look up and read many pieces in batched reads.
 - `Vault::open_repairing` is the explicit salvage for an index with stale or dangling pointers: it prunes them, commits, and reports what was dropped. Never the default open.

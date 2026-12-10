@@ -1184,3 +1184,58 @@ fn locate_many_matches_locate() {
     assert_eq!(many.load(std::sync::atomic::Ordering::Relaxed), m2, "every block of the walk in the index cache");
     assert!(v.locate_many(&[]).unwrap().is_empty());
 }
+
+/// A lazy open's walk that refuses (a torn leaf) refuses every time it is asked again, and every write with it: the vault never settles on a live set that lacks what lay under the refused step's pointers.
+/// Until 2026-12-10 the refused step had already taken its pointers off the walk's list, the next call walked on without them, and the vault settled and took writes.
+#[test]
+fn a_refused_walk_step_stays_refused() {
+    let dir = TempDir::new().unwrap();
+    let (pa, pb) = paths(&dir, "refused");
+    {
+        let mut v = open_vault(&pa, &pb, RING + 4096);
+        let items: Vec<([u8; 32], Vec<u8>)> = (0..600u64).map(|i| (key(i), val(i))).collect();
+        for chunk in items.chunks(100) {
+            let refs: Vec<(&[u8; 32], &[u8])> = chunk.iter().map(|(k, v)| (k, v.as_slice())).collect();
+            v.put_batch(&refs, 2_000).unwrap();
+        }
+    }
+    // One value's leaf torn on both copies: found by the value's bytes, which a lone leaf carries in the clear.
+    let needle = val(333);
+    for p in [&pa, &pb] {
+        let mut d = FileDev::open(p).unwrap();
+        let mut buf = ZERO_BLOCK;
+        let at = (RING..RING + 4096).find(|&lba| {
+            d.read(lba, &mut buf).unwrap();
+            buf.windows(needle.len()).any(|w| w == &needle[..])
+        });
+        let at = at.expect("the leaf is on the device");
+        buf[1 << 11..(1 << 11) + 64].fill(0xFF);
+        d.write(at, &buf).unwrap();
+        d.flush().unwrap();
+    }
+    let open = |lazy: bool| {
+        let (a, b) = (FileDev::open(&pa).unwrap(), FileDev::open(&pb).unwrap());
+        if lazy {
+            Vault::open_lazy(Mirror::new(a, b), HOST_RING_LOG2, 3_000, DeletePolicy::UnlinkOnly)
+        } else {
+            Vault::open(Mirror::new(a, b), HOST_RING_LOG2, 3_000, DeletePolicy::UnlinkOnly)
+        }
+    };
+    assert!(open(false).is_err(), "the eager open refuses the torn leaf");
+    let mut v = open(true).unwrap();
+    assert_eq!(v.get(&key(5)).unwrap(), Some(val(5)));
+    for ask in 0..4 {
+        let refused = loop {
+            match v.settle_step() {
+                Ok(false) => {}
+                Ok(true) => panic!("the walk settled over a torn leaf, asked {ask} times"),
+                Err(e) => break e,
+            }
+        };
+        assert!(matches!(refused, manifestus::Error::Corrupt(_)), "{refused}");
+        assert!(!v.settled());
+        assert!(v.put(&key(9_000 + ask), b"no", 3_000).is_err(), "a write meets the walk's refusal, asked {ask} times");
+        assert!(v.delete(&key(5), 3_000).is_err());
+    }
+    assert_eq!(v.get(&key(5)).unwrap(), Some(val(5)), "and reads go on");
+}

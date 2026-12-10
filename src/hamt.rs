@@ -120,6 +120,11 @@ impl Visited {
         self.bits[word] |= mask;
         Ok(())
     }
+
+    /// Take back a mark [`Self::reach`] made: a walk step that refused undoes its own marks, so the same step asked again meets the same refusal and no other (`Hamt::walk_tree_step`).
+    fn unreach(&mut self, lba: u64) {
+        self.bits[(lba >> 6) as usize] &= !(1u64 << (lba & ((1 << 6) - 1)));
+    }
 }
 
 /// A node read at path depth `depth` must say so itself: its stored depth is the self-address the reap repoints by, and a chain of nodes claiming other depths is how a crafted tree runs the walk past the key's 52 levels (`chunk` would index byte 32).
@@ -951,36 +956,58 @@ impl Hamt {
             todo.extend(part);
             return Err(e);
         }
-        for (&(lba, hash, route, depth), buf) in part.iter().zip(&blocks) {
-            visited.reach(lba)?;
-            let Some(doc) = doc_of(buf, lba, &hash, tract.len)? else {
-                stale.push(StalePointer { route, hash, lba });
-                continue;
-            };
-            out.push((lba, hash));
-            match doc {
-                TractDoc::Node(node) => {
-                    node_at_depth(&node, lba, depth)?;
-                    for (slot, c) in node.children.iter().enumerate() {
-                        if let Some(Child::Committed { hash, lba }) = c {
-                            todo.push((*lba, *hash, route_with_chunk(route, depth, slot as u8), depth + 1));
+        // A step that refuses leaves the walk exactly as it was before the step: the pointers back on the list, the step's finds and its marks taken back.
+        // WHY: a refusal (a torn block, a block reached twice) is the open's refusal, and a caller may ask again (`Vault::settle` runs before every write). Until 2026-12-10 a refused step had already taken its pointers off the list, so the next call walked on without them and settled on a live set that lacked whatever lay under them: the vault then took writes, and the reap would have treated those values' blocks as dead.
+        let marks = (todo.len(), out.len(), referenced.len(), stale.len());
+        // The position the item being processed has marked reached and not yet recorded in `out` or `stale`.
+        let mut pending: Option<u64> = None;
+        let mut step = || -> Result<()> {
+            for (&(lba, hash, route, depth), buf) in part.iter().zip(&blocks) {
+                visited.reach(lba)?;
+                pending = Some(lba);
+                let Some(doc) = doc_of(buf, lba, &hash, tract.len)? else {
+                    stale.push(StalePointer { route, hash, lba });
+                    pending = None;
+                    continue;
+                };
+                out.push((lba, hash));
+                pending = None;
+                match doc {
+                    TractDoc::Node(node) => {
+                        node_at_depth(&node, lba, depth)?;
+                        for (slot, c) in node.children.iter().enumerate() {
+                            if let Some(Child::Committed { hash, lba }) = c {
+                                todo.push((*lba, *hash, route_with_chunk(route, depth, slot as u8), depth + 1));
+                            }
                         }
                     }
-                }
-                TractDoc::Direct { furrows, .. } => {
-                    for f in furrows {
-                        visited.reach(f)?;
-                        referenced.push(f);
+                    TractDoc::Direct { furrows, .. } => {
+                        for f in furrows {
+                            visited.reach(f)?;
+                            referenced.push(f);
+                        }
                     }
-                }
-                TractDoc::Extent { size, runs, .. } => {
-                    for pos in expand_runs(&runs, size, tract.len)? {
-                        visited.reach(pos)?;
-                        referenced.push(pos);
+                    TractDoc::Extent { size, runs, .. } => {
+                        for pos in expand_runs(&runs, size, tract.len)? {
+                            visited.reach(pos)?;
+                            referenced.push(pos);
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
+            Ok(())
+        };
+        if let Err(e) = step() {
+            for lba in out[marks.1..].iter().map(|o| o.0).chain(referenced[marks.2..].iter().copied()).chain(stale[marks.3..].iter().map(|s| s.lba)).chain(pending) {
+                visited.unreach(lba);
+            }
+            todo.truncate(marks.0);
+            out.truncate(marks.1);
+            referenced.truncate(marks.2);
+            stale.truncate(marks.3);
+            todo.extend(part);
+            return Err(e);
         }
         Ok(())
     }

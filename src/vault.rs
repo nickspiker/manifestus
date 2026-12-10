@@ -333,7 +333,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         Self::open_with(mirror, ring_log2, now, policy, false)
     }
 
-    /// [`Self::open`] returning before the walk of the index that finds what is live: reads are served at once, and the walk is the caller's to step ([`Self::settle_step`]) between them — every write finishes it first, so writes behave exactly as after an eager open. Its refusals (a torn or reused block behind a committed pointer) arrive from the walk, not from here. Open cost becomes the head search, whatever the vault holds (2026-10-25: the walk read one leaf per entry, 1.3 s at eight thousand on a desktop SSD). A migrating-layout vault opens eagerly.
+    /// [`Self::open`] returning before the walk of the index that finds what is live: reads are served at once, and the walk is the caller's to step ([`Self::settle_step`]) between them — every write finishes it first, so writes behave exactly as after an eager open. Its refusals (a torn or reused block behind a committed pointer) arrive from the walk, not from here. Open cost becomes the head search, whatever the vault holds (2026-10-25: the walk read one leaf per entry, 1.3 s at eight thousand on a desktop SSD). The migrating profile's is [`Self::open_migrating_lazy`].
     pub fn open_lazy(mirror: Mirror<A, B>, ring_log2: u8, now: i64, policy: crate::DeletePolicy) -> Result<Self> {
         Self::open_with(mirror, ring_log2, now, policy, true)
     }
@@ -420,14 +420,20 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     /// Open or genesis a vault of the MIGRATING profile (RING.md "Migrating Rings"): the root ring of `geometry` at block 0 of each device and the tract right after it, the spine living in a run of the tract's own clean space (a residence) that the newest root entry names and moving to a fresh one every `residency` rotations (the owner, 2026-12-10: residences come from the tract, no band).
     /// `geometry` is the board's value and is needed at every open. `ring_log2` and `residency` are used at genesis only: an existing vault's are in its newest root entry.
     /// At genesis the spine's exponent must give at least FENCE_K slots, and where the erase block is more than a page (raw NAND) a residence must be a whole number of erase blocks and at least two, with the fence's look back clear of the block being erased.
-    pub fn open_migrating(
-        mut mirror: Mirror<A, B>,
-        geometry: RootGeometry,
-        ring_log2: u8,
-        residency: u64,
-        now: i64,
-        policy: crate::DeletePolicy,
-    ) -> Result<Self> {
+    pub fn open_migrating(mirror: Mirror<A, B>, geometry: RootGeometry, ring_log2: u8, residency: u64, now: i64, policy: crate::DeletePolicy) -> Result<Self> {
+        Self::open_migrating_with(mirror, geometry, ring_log2, residency, now, policy, false)
+    }
+
+    /// [`Self::open_migrating`] returning before the walk of the index that finds what is live, as [`Self::open_lazy`] does for the host profile: reads are served at once, the walk is the caller's to step ([`Self::settle_step`]) between them, and every write finishes it first, so writes behave exactly as after the eager open.
+    /// Everything the eager open does before its walk is done here before returning: the root ring's two copies brought level, the newest root entry read, the spine's head found at the residence the root names, a move the power cut before its first commit finished (the residence erased again, the root told where its entries begin), and the residences held (the plow steps over them from the first append).
+    /// What waits for the walk's last step is what needs the live set: the reap's place, the fence, the unlinking of stale pointers, and the walk's own refusals (a torn or reused block behind a committed pointer), which arrive from [`Self::settle_step`] or from the first write, where the eager open refuses at once.
+    /// A genesis (a blank device, or one whose genesis the power cut) has nothing to walk and comes back settled.
+    pub fn open_migrating_lazy(mirror: Mirror<A, B>, geometry: RootGeometry, ring_log2: u8, residency: u64, now: i64, policy: crate::DeletePolicy) -> Result<Self> {
+        Self::open_migrating_with(mirror, geometry, ring_log2, residency, now, policy, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_migrating_with(mut mirror: Mirror<A, B>, geometry: RootGeometry, ring_log2: u8, residency: u64, now: i64, policy: crate::DeletePolicy, lazy: bool) -> Result<Self> {
         heal_root(&mut mirror, geometry)?;
         if let Some(root) = read_root_mirrored(&mut mirror, geometry)? {
             // A genesis the power cut between its root entry and its first spine entry: the first root entry, its residence holding no entry, and nothing sealed anywhere past the root ring. Nothing was ever committed, so the genesis is made again. Anything sealed past the root ring is a real vault, opened (or refused) as one.
@@ -438,7 +444,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
                 empty && !sealed_from(&mut mirror, geometry.pages())?
             };
             if !unfinished {
-                return Self::resume_migrating(mirror, root, None, policy);
+                return Self::resume_migrating(mirror, root, None, policy, lazy);
             }
         } else {
             if Ring::bootstrap_n(&mut mirror)?.is_some() {
@@ -564,14 +570,15 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         let Some(root) = read_root_mirrored(&mut mirror, geometry)? else {
             return Err(Error::Corrupt("no root entry: not a vault of the migrating profile (repair needs an existing root)".into()));
         };
-        let mut vault = Self::resume_migrating(mirror, root, Some(&mut report), policy)?;
+        let mut vault = Self::resume_migrating(mirror, root, Some(&mut report), policy, false)?;
         vault.commit(now)?;
         Ok((vault, report))
     }
 
     /// Resume a migrating vault: the spine at the root's current residence, or, when that one holds no entry, at the one before (a crash between the root entry of a move and the first commit at the new residence: the A/B pattern).
     /// In that second case the move is finished here: the new residence is erased again (a first commit torn there leaves a page that cannot be written twice on raw NAND) and the spine arrives in it, so the next commit lands where the root says the spine lives and the root is never left naming an empty residence.
-    fn resume_migrating(mirror: Mirror<A, B>, mut root: RootEntry, repair: Option<&mut RepairReport>, policy: crate::DeletePolicy) -> Result<Self> {
+    /// `lazy` leaves the walk of the index to the caller's steps ([`Self::open_migrating_lazy`]); everything above is done either way.
+    fn resume_migrating(mirror: Mirror<A, B>, mut root: RootEntry, repair: Option<&mut RepairReport>, policy: crate::DeletePolicy, lazy: bool) -> Result<Self> {
         let erase = root.geometry.block_pages_log2();
         let n = 1u64 << root.ring_log2;
         let moved = root.was != root.at;
@@ -595,6 +602,9 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             ring.arrive(root.at);
         }
         let tract_base = root.geometry.pages();
+        if lazy {
+            return Self::resume_unsettled(ring, tract_base, Some(root), policy);
+        }
         Self::resume_common_with(ring, tract_base, Some(root), repair, policy)
     }
 
