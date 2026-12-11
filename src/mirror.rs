@@ -266,8 +266,14 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
                 false
             }
         });
+        // A batch that fails stays staged, whole: nothing above this was told its blocks landed, reads go on seeing them as staged, and what was staged is the caller's to write again or to drop ([`Self::unstage`]).
+        // Until 2026-12-11 the staging was emptied before the write, so a refused write left the vault's index naming blocks that were on no device and in no staging, and every read failed from then on (ferros crates/onevault, the store's writes meeting an older region).
+        if let Err(e) = self.write_verified_batch_now(&refs) {
+            drop(refs);
+            self.pending = pending;
+            return Err(e);
+        }
         let keep = core::mem::take(&mut self.keep);
-        self.write_verified_batch_now(&refs)?;
         // The lookup below is a binary search: `refs` was sorted by position and deduplicated above, so each position is there once and in order (Photon's review of 090ffae: a refs out of order would quietly keep nothing).
         debug_assert!(refs.windows(2).all(|w| w[0].0 < w[1].0), "drain: refs sorted and deduplicated by position");
         for lba in keep {
@@ -277,6 +283,12 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
             }
         }
         Ok(())
+    }
+
+    /// Drop everything staged, unwritten: the vault's answer to a write that failed, whose appends no committed generation names ([`crate::Vault`] puts itself back at its committed head and stages afresh).
+    pub fn unstage(&mut self) {
+        self.pending.clear();
+        self.keep.clear();
     }
 
     /// Write `buf` at `lba` on every present device, verifying each by read-back before touching the next. See module docs for the failure matrix. Staged appends are written out first.

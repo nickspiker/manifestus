@@ -58,6 +58,12 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         Ok(())
     }
 
+    /// The held runs as the committed head has them: the residences and the committed extents' runs, a run a reserve was holding for a leaf that never landed let go (`Vault::restore_head`).
+    pub(super) fn rehold_committed(&mut self) -> Result<()> {
+        self.ext_held = runs_of(&self.extents);
+        self.rehold()
+    }
+
     /// The open's walk is done and `self.extents` holds what it met: their runs join the held runs.
     pub(super) fn adopt_extents(&mut self) -> Result<()> {
         let residences = match &self.root {
@@ -79,6 +85,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     fn unwind(&mut self) -> Result<()> {
         let head = self.ring.head().ok_or_else(|| Error::Corrupt("a tract extent on a vault with no head".into()))?;
         self.hamt = Hamt::from_root(head.hamt_hash, head.hamt_lba);
+        self.unlinked_applied = false;
         self.pending_reap = None;
         Ok(())
     }
@@ -99,7 +106,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     }
 
     /// One change to the extents' leaves, committed: `change` rewrites leaves against the committed index and returns the table as the commit will leave it; it is given the generation a tombstone it writes is to record.
-    /// The table and the held runs follow only once the commit has landed. A refusal for want of room is answered as a put's is (a commit to slide the fence, a reap window, one grow) and the change made again from the committed head; any other error leaves the index at the committed head and the table as it was.
+    /// The table and the held runs follow only once the commit's entry has landed, and then at once (`Vault::commit_told`). A refusal for want of room is answered as a put's is (a commit to slide the fence, a reap window, one grow) and the change made again from the committed head; any other error leaves the index at the committed head and the table as it was.
     fn extent_commit(&mut self, now: i64, change: &dyn Fn(&mut Self, u64) -> Result<Vec<RawExtent>>) -> Result<()> {
         if self.hamt.has_uncommitted() {
             self.commit(now)?;
@@ -110,15 +117,19 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         let mut passes = 0u64;
         loop {
             let gen = self.ring.head().map_or(0, |h| h.gen) + 1;
-            let r = match change(self, gen) {
-                Ok(table) => self.commit(now).map(|()| table),
-                Err(e) => Err(e),
-            };
-            let e = match r {
+            let e = match change(self, gen) {
                 Ok(table) => {
-                    self.ext_held = runs_of(&table);
-                    self.extents = table;
-                    return self.rehold();
+                    let (landed, r) = self.commit_told(now);
+                    if landed {
+                        // The table follows the entry, whatever the upkeep after it answered: the index the head names has these leaves.
+                        // Until 2026-12-11 an error after the entry landed left the old table beside the new index, and a removal that had landed was refused, when asked again, for a leaf that was gone.
+                        self.ext_held = runs_of(&table);
+                        self.extents = table;
+                        self.rehold()?;
+                        return r;
+                    }
+                    let Err(e) = r else { unreachable!("a commit that answers Ok landed its entry") };
+                    e
                 }
                 Err(e) => e,
             };
@@ -192,6 +203,11 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     /// An extent already under the name is removed by the same commit. A name that holds a value is refused.
     /// TractFull when the tract has no such run and cannot make one (the device is full, or what is free is in pieces smaller than the run).
     pub fn extent_reserve(&mut self, name: &[u8; 32], owner: &[u8; 32], blocks: u64, now: i64) -> Result<Extent> {
+        let r = self.extent_reserve_unmended(name, owner, blocks, now);
+        self.whole(r)
+    }
+
+    fn extent_reserve_unmended(&mut self, name: &[u8; 32], owner: &[u8; 32], blocks: u64, now: i64) -> Result<Extent> {
         self.settle()?;
         if blocks == 0 {
             return Err(Error::Corrupt("a tract extent of no blocks".into()));
@@ -271,6 +287,11 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     /// Write `blocks` into the open extent under `name` from its block `at_block`, on both copies, each written and read back. No commit: the extent's leaf already names the run.
     /// Bounds when the blocks do not lie inside the extent; Corrupt when there is no open extent under the name.
     pub fn extent_write(&mut self, name: &[u8; 32], at_block: u64, blocks: &[Block]) -> Result<()> {
+        let r = self.extent_write_unmended(name, at_block, blocks);
+        self.whole(r)
+    }
+
+    fn extent_write_unmended(&mut self, name: &[u8; 32], at_block: u64, blocks: &[Block]) -> Result<()> {
         self.settle()?;
         let Some(e) = self.extents.iter().find(|x| x.key == *name && x.gone.is_none()).map(|x| x.extent) else {
             return Err(Error::Corrupt("a write to a tract extent that is not there".into()));
@@ -323,6 +344,11 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     /// Seal the open extent under `name`: its length in bytes and the BLAKE3 of them recorded, the blocks past the length given back (once the fence lets them go), durable on return.
     /// Bounds when the length is more than the extent holds.
     pub fn extent_seal(&mut self, name: &[u8; 32], bytes: u64, hash: [u8; 32], now: i64) -> Result<Extent> {
+        let r = self.extent_seal_unmended(name, bytes, hash, now);
+        self.whole(r)
+    }
+
+    fn extent_seal_unmended(&mut self, name: &[u8; 32], bytes: u64, hash: [u8; 32], now: i64) -> Result<Extent> {
         self.settle()?;
         let Some(e) = self.extents.iter().find(|x| x.key == *name && x.gone.is_none()).map(|x| x.extent) else {
             return Err(Error::Corrupt("a seal of a tract extent that is not there".into()));
@@ -384,6 +410,11 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
 
     /// Remove the extent under `name`, open or sealed, durable on return: false when there is none. Its blocks are room again once the fence lets them go ([`Self::extent_tend`]).
     pub fn extent_remove(&mut self, name: &[u8; 32], now: i64) -> Result<bool> {
+        let r = self.extent_remove_unmended(name, now);
+        self.whole(r)
+    }
+
+    fn extent_remove_unmended(&mut self, name: &[u8; 32], now: i64) -> Result<bool> {
         self.settle()?;
         if !self.extents.iter().any(|x| x.key == *name && x.gone.is_none()) {
             return Ok(false);
@@ -394,6 +425,11 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
 
     /// Remove every extent of `owner`, open and sealed, in one commit, durable on return: how many went.
     pub fn extent_remove_owner(&mut self, owner: &[u8; 32], now: i64) -> Result<usize> {
+        let r = self.extent_remove_owner_unmended(owner, now);
+        self.whole(r)
+    }
+
+    fn extent_remove_owner_unmended(&mut self, owner: &[u8; 32], now: i64) -> Result<usize> {
         self.settle()?;
         let names: Vec<[u8; 32]> = self.extents.iter().filter(|x| x.gone.is_none() && x.extent.owner == *owner).map(|x| x.key).collect();
         if !names.is_empty() {
@@ -423,6 +459,11 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     /// Give back the runs of the removed extents the fence has let go of: their tombstones deleted in one commit, their blocks ordinary tract space from then. How many runs went.
     /// Every write's commit runs it (`maybe_reap`); an embedder calls it only to get room back without writing anything else.
     pub fn extent_tend(&mut self, now: i64) -> Result<usize> {
+        let r = self.extent_tend_unmended(now);
+        self.whole(r)
+    }
+
+    fn extent_tend_unmended(&mut self, now: i64) -> Result<usize> {
         self.settle()?;
         let head_gen = self.ring.head().map_or(0, |h| h.gen);
         let keys: Vec<[u8; 32]> = self.extents.iter().filter(|x| x.gone.is_some_and(|g| ripe(g, head_gen))).map(|x| x.key).collect();

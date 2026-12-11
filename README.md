@@ -222,6 +222,10 @@ vault.delete(&key, now)?;                         // durable on return; false if
 
 `now` is the caller's clock as an `i64` (Eagle Time oscillations by the stack's convention); the engine records it and never interprets it.
 
+A write call that answers with an error leaves the open vault at its committed head, in RAM as on the device: every value committed before reads, a later write that fits lands, and one that meets the same fault fails the same way again.
+Nothing is left staged and the index names no block that did not land, so a vault that met a device's refusal or a failed write needs no reopen (tests/refused.rs: a fault at every write of every kind of call).
+The committed head is the newest spine entry that landed, which can be the failed call's own: where the entry landed and the upkeep after it failed (the spine's move on the migrating profile, the fence's read back), the call answers with the error and its value is there, as after a power cut at that point, and a `get` tells.
+
 Keys are 32-byte hashes — deriving them is your job (`blake3::derive_key` over your logical key, or a tohu-derived key).
 Values up to ~3.9KB live inline in a single leaf; larger values shard into furrows transparently.
 A vault opens from whatever it finds: an existing spine resumes at its committed head, a genuinely empty device gets genesis, and anything in between is refused, loudly.

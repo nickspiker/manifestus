@@ -73,6 +73,16 @@ impl LivePage {
     }
 }
 
+/// What a position of the live set was before a delta touched it.
+enum Was {
+    Absent,
+    Tree,
+    Hashed([u8; 32]),
+}
+
+/// What [`LiveSet::apply_kept`] changed, for [`LiveSet::unapply`]: each position touched, in order, with what it was.
+pub struct Unapply(Vec<(u64, Was)>);
+
 /// A position's page, its word in the page's bitmaps, and its bit.
 fn place(lba: u64) -> (usize, usize, u64) {
     let slot = (lba as usize) & (LIVE_PAGE - 1);
@@ -102,6 +112,42 @@ impl LiveSet {
         }
         for (lba, hp) in delta.removed {
             self.remove(lba, &hp);
+        }
+    }
+
+    /// [`Self::apply`], keeping what each position it touches was before: the commit applies its delta before the spine entry is written (the entry records the live count), and a spine write that fails hands this back to [`Self::unapply`].
+    pub fn apply_kept(&mut self, delta: Delta) -> Unapply {
+        let mut was = Vec::with_capacity(delta.added.len() + delta.removed.len());
+        for (lba, hp) in delta.added {
+            was.push((lba, self.was(lba)));
+            self.insert(lba, hp);
+        }
+        for (lba, hp) in delta.removed {
+            was.push((lba, self.was(lba)));
+            self.remove(lba, &hp);
+        }
+        Unapply(was)
+    }
+
+    /// The set as it was before the [`Self::apply_kept`] that gave `kept`: each position put back, the last touched first, so a position touched twice ends as it began.
+    pub fn unapply(&mut self, kept: Unapply) {
+        for (lba, was) in kept.0.into_iter().rev() {
+            // Emptied whatever it holds now (its own recorded hash takes the hashed entry out, and `remove` takes an entry by position alone whatever the hash), then made what it was.
+            let now = self.hash_at(lba).copied().unwrap_or([0u8; 32]);
+            self.remove(lba, &now);
+            match was {
+                Was::Absent => {}
+                Was::Tree => self.mark_referenced(lba),
+                Was::Hashed(hp) => self.insert(lba, hp),
+            }
+        }
+    }
+
+    fn was(&self, lba: u64) -> Was {
+        match self.hash_at(lba) {
+            Some(hp) => Was::Hashed(*hp),
+            None if self.tree_only(lba) => Was::Tree,
+            None => Was::Absent,
         }
     }
 
@@ -323,6 +369,14 @@ pub struct Vault<A: BlockDev, B: BlockDev> {
     ext_fresh: Vec<[u8; 32]>,
     /// Whether this session, running on one copy, has committed a generation for its extent writes (`Self::extent_write`).
     ext_solo: bool,
+    /// The reap cursor and the fence limit as the committed head has them: set when the open's walk is done and at every spine entry that lands, and what [`Self::restore_head`] puts back.
+    /// The entry records the reap, but an open derives its own (`derive_reap`), so the head's field is not always the session's.
+    head_reap: u64,
+    head_fence: Option<u64>,
+    /// The stale and dangling pointers the open unlinked in RAM (`finish_open_live`), as (route, hash, position), until a commit has landed the index without them.
+    /// A reload of the committed head (a grow's barrier, a rescue, a restore) brings them back into the index, and the next commit unlinks them again (`unlinked_applied`: whether the index in RAM is without them now).
+    unlinked: Vec<([u8; 32], [u8; 32], u64)>,
+    unlinked_applied: bool,
 }
 
 /// The open's walk of the committed index, resumable: the pointers still to read and what the read ones gave.
@@ -427,6 +481,10 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             ext_held: Vec::new(),
             ext_fresh: Vec::new(),
             ext_solo: false,
+            head_reap: 0,
+            head_fence: None,
+            unlinked: Vec::new(),
+            unlinked_applied: false,
             settling: None,
         })
     }
@@ -563,6 +621,10 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             ext_held: Vec::new(),
             ext_fresh: Vec::new(),
             ext_solo: false,
+            head_reap: 0,
+            head_fence: None,
+            unlinked: Vec::new(),
+            unlinked_applied: false,
             settling: None,
         })
     }
@@ -706,6 +768,10 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             ext_held: Vec::new(),
             ext_fresh: Vec::new(),
             ext_solo: false,
+            head_reap: 0,
+            head_fence: None,
+            unlinked: Vec::new(),
+            unlinked_applied: false,
             settling,
         })
     }
@@ -737,8 +803,73 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         }
         let Settling { live, stale, visited, .. } = *s;
         self.extents = visited.extents;
-        self.finish_open_live(live, stale, Vec::new(), None)?;
+        if let Err(e) = self.finish_open_live(live, stale, Vec::new(), None) {
+            // The open's tail refused or failed (an extent over a residence, a read): the vault is unsettled again, its walk to do from the start, as the doc above says.
+            // Until 2026-12-11 it was left counted as settled with whatever the tail had reached, which before the live set is in place is an empty one: the next write would have been let onto live blocks.
+            self.unsettle()?;
+            return Err(e);
+        }
         Ok(true)
+    }
+
+    /// The vault as [`Self::resume_unsettled`] makes it from the committed head, in place: nothing staged, the index at the head's root, the cursors the head's, no live set, the walk to do from the start.
+    fn unsettle(&mut self) -> Result<()> {
+        self.ring.mirror().unstage();
+        let head = self.ring.head().ok_or_else(|| Error::Corrupt("a vault with no head".into()))?.clone();
+        self.hamt = Hamt::from_root(head.hamt_hash, head.hamt_lba);
+        self.tract.plow = head.plow;
+        self.tract.len = head.tract_blocks;
+        self.tract.reap = 0;
+        self.tract.fence_limit = None;
+        self.tract.held = match &self.root {
+            Some(root) => held_of(root, head.gen, self.tract.base, head.tract_blocks)?,
+            None => Vec::new(),
+        };
+        self.live = LiveSet::default();
+        self.extents = Vec::new();
+        self.ext_held = Vec::new();
+        self.pending_reap = None;
+        self.pending_kernels = None;
+        self.unlinked = Vec::new();
+        self.unlinked_applied = false;
+        self.settling = Some(Box::new(Settling { todo: self.hamt.walk_start(), visited: crate::hamt::Visited::new(self.tract.len), live_blocks: Vec::new(), referenced: Vec::new(), live: LiveSet::default(), stale: Vec::new() }));
+        Ok(())
+    }
+
+    /// The open engine put back at its committed head, as far as any reader or later writer can tell: what a write call that failed leaves.
+    /// Nothing staged (the failed call's appends are named by no committed generation); the index at the head's root; the plow and the tract's length the head's; the reap and the fence as they stood when the head landed; the held runs the root's and the committed extents'; no staged reap window, no kernels waiting for an entry.
+    /// The live set needs nothing: it moves only as a spine entry lands ([`Self::commit`]).
+    /// No device is read or written, so a restore cannot itself meet the fault it answers.
+    /// The pointers the open unlinked and no commit has landed yet come back with the head's root; the next commit unlinks them again.
+    fn restore_head(&mut self) -> Result<()> {
+        self.ring.mirror().unstage();
+        let head = self.ring.head().ok_or_else(|| Error::Corrupt("a vault with no head".into()))?;
+        self.hamt = Hamt::from_root(head.hamt_hash, head.hamt_lba);
+        self.tract.plow = head.plow;
+        self.tract.len = head.tract_blocks;
+        self.tract.reap = self.head_reap;
+        self.tract.fence_limit = self.head_fence;
+        self.unlinked_applied = false;
+        self.pending_reap = None;
+        self.pending_kernels = None;
+        self.rehold_committed()
+    }
+
+    /// The end of a write call that is one whole thing to its caller (a put, a batch, a removal, a grow, an extent's reserve): any error leaves the engine at its committed head.
+    /// A vault whose open's walk is not done has written nothing and has nothing to put back.
+    fn whole<T>(&mut self, r: Result<T>) -> Result<T> {
+        if r.is_err() && self.settling.is_none() {
+            self.restore_head()?;
+        }
+        r
+    }
+
+    /// The end of a step the ladders call (a commit, a reap window, a rescue): Fenced and TractFull are refusals made before a byte is staged, whose callers go on from the index as it stands (a commit to slide the fence, a reap, a grow and a replay), so those two leave it; any other error is a device's or a broken block's, and leaves the engine at its committed head.
+    fn whole_unless_refused<T>(&mut self, r: Result<T>) -> Result<T> {
+        match r {
+            Err(Error::Fenced(_)) | Err(Error::TractFull) => r,
+            r => self.whole(r),
+        }
     }
 
     /// The open's walk to its end: what every write waits for, so a lazily opened vault writes exactly as an eagerly opened one.
@@ -762,11 +893,14 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             }
         }
         let pruned_any = !stale.is_empty() || !dangling.is_empty();
+        // Kept until a commit lands the index without them: a commit that fails, or a barrier that reloads the head, brings them back, and the next commit unlinks them again.
+        self.unlinked = stale.iter().map(|s| (s.route, s.hash, s.lba)).chain(dangling.iter().map(|d| (d.route, d.hash, d.lba))).collect();
+        self.unlinked_applied = true;
         // The reap is DERIVED, not trusted: the maximal monotone value whose clean region [plow, reap + len) is verifiably live-free right now. Works identically for legacy (pre-reap) vaults, whose mixed layout simply derives near-zero clean space — ordinary cleaning then migrates them, no format break.
         self.tract.reap = derive_reap(self.tract.plow, self.tract.len, &live);
+        self.head_reap = self.tract.reap;
         self.live = live;
-        let fences = self.ring.recent_fences(FENCE_K)?;
-        self.tract.fence_limit = fence_from(&fences);
+        self.refence()?;
         // Rescue commits stamp head-time+1 — resume has no wall clock, and monotonicity over the head is all the spine asks of a generation's eagle_time.
         let rescue_now = self.ring.head().map(|h| h.eagle_time + 1).unwrap_or(1);
         let migrating = self.root.is_some();
@@ -778,11 +912,12 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             v.tract.fence_limit = None;
             let mut committed = v.commit(rescue_now).is_ok();
             if !committed {
+                // The waiver again: a commit a device failed has put the fence back with the rest of the committed head (`restore_head`), and the grow's commit is the same repair's.
+                v.tract.fence_limit = None;
                 // A broken vault is usually FULL-shaped too — grow WITHOUT the barrier reload (the reload would resurrect the danglings and then fail Seal on them); the pruned index rides across and the grow's own commit lands it.
                 committed = v.grow_preserving(v.tract.len * 2, rescue_now + 1).is_ok();
             }
-            let fences = v.ring.recent_fences(FENCE_K)?;
-            v.tract.fence_limit = fence_from(&fences);
+            v.refence()?;
             if !committed {
                 probe_allowed = false;
             }
@@ -887,16 +1022,22 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             match attempt {
                 Ok(()) => return Ok(()),                Err(Error::Fenced(_)) => {
                     // Slides old entries out of the K-window → fence rises. A commit that is ITSELF fenced past the heartbeat ladder is the terminal deadlock — the rescue is the exit, but ONLY against a pristine index: the field's 214 lost blocks (2026-08-24) were relocations whose repoint descents hunted pointers thru THIS put's own half-mutated arena and missed silently. Roll the in-flight put back to the committed root (its provisional appends become orphans a later window reaps), rescue clean, and let the loop retry the put from scratch.
-                    if let Err(Error::Fenced(_)) = self.commit(now) {
-                        self.rollback_to_head(now, true)?;
-                        match self.rescue(now) {
-                            Ok(_) => {}
-                            Err(Error::TractFull) if !grew => {
-                                self.grow_in_ladder(now)?;
-                                grew = true;
+                    match self.commit(now) {
+                        Err(Error::Fenced(_)) => {
+                            self.rollback_to_head(now, true)?;
+                            match self.rescue(now) {
+                                Ok(_) => {}
+                                Err(Error::TractFull) if !grew => {
+                                    self.grow_in_ladder(now)?;
+                                    grew = true;
+                                }
+                                Err(e) => return Err(e),
                             }
-                            Err(e) => return Err(e),
                         }
+                        // Landed, or refused for want of room with the index as it stood: the loop tries the put again, as it always did.
+                        Ok(()) | Err(Error::TractFull) => {}
+                        // A device's error, and the engine back at its committed head (`commit`): the batch's earlier entries went with the index, so the batch fails here. Passed over, the put would have been tried again on the restored index and the batch reported whole without them.
+                        Err(e) => return Err(e),
                     }
                 }
                 Err(Error::TractFull) if self.bounded_live_heavy() => {
@@ -971,6 +1112,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             (head.hamt_hash, head.hamt_lba)
         };
         self.hamt = Hamt::from_root(h, l);
+        self.unlinked_applied = false;
         self.pending_reap = None;
         Ok(())
     }
@@ -985,6 +1127,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             (head.hamt_hash, head.hamt_lba)
         };
         self.hamt = Hamt::from_root(h, l);
+        self.unlinked_applied = false;
         // A staged reap belongs to the arena just discarded: its relocations are gone, so its window must stay occupied.
         self.pending_reap = None;
         match self.rescue(now) {
@@ -996,6 +1139,12 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
 
     /// GROUP COMMIT with deletes: apply MANY put-or-delete ops IN ORDER, durable on return, under ONE spine commit (put_batch's law extended to mixed ops — a rarangi transaction's apply phase is [row puts + catalog put + superroot put + WAL retire-delete], and each riding its own commit was the 4-5x amplification behind the field's 40s message sends, 2026-09-02). `Some(value)` = put (identical-overwrite skipped), `None` = delete (absent key skipped). Order is preserved, which is load-bearing for callers whose LAST op is their visibility/cleanup edge (rarangi puts the WAL retire last): a mid-ladder Fenced heartbeat commit can land a PREFIX of the batch early — durability sooner, never out of order — so an op only ever lands after everything before it. NOT atomic under that heartbeat window: a caller needing all-or-nothing must anchor on its own journal (rarangi's WAL put precedes this and replays the full set on crash).
     pub fn apply_batch(&mut self, items: &[(&[u8; 32], Option<&[u8]>)], now: i64) -> Result<()> {
+        // Whole or not at all in RAM, as on the device: an error leaves the engine at its committed head (`whole`), which holds the prefix a ladder's commit landed and nothing else of the batch.
+        let r = self.apply_batch_unmended(items, now);
+        self.whole(r)
+    }
+
+    fn apply_batch_unmended(&mut self, items: &[(&[u8; 32], Option<&[u8]>)], now: i64) -> Result<()> {
         // A lazy open's walk first: a write needs the live set (see open_lazy).
         self.settle()?;
         if items.is_empty() {
@@ -1072,6 +1221,11 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
 
     /// Delete, durable on return. Returns false if the key was absent.
     pub fn delete(&mut self, key: &[u8; 32], now: i64) -> Result<bool> {
+        let r = self.delete_unmended(key, now);
+        self.whole(r)
+    }
+
+    fn delete_unmended(&mut self, key: &[u8; 32], now: i64) -> Result<bool> {
         // A lazy open's walk first: a write needs the live set (see open_lazy).
         self.settle()?;
         let existed = {
@@ -1091,6 +1245,12 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     ///
     /// The plow is re-aligned to the smallest monotone value ≥ the current plow whose wrapped position under the NEW length equals the current wrapped position, so the sweep continues from the same physical block. With that continuity, any position's revisit gap stays ≥ the tract length at its previous visit, and the per-generation fence (min of plow_i + tract_blocks_i) keeps every pre-grow generation in the K-window fully restorable. The alignment jump only burns fence budget, never adds any — strictly conservative; the put/commit heartbeat ladders absorb a tight window.
     pub fn grow(&mut self, new_tract_blocks: u64, now: i64) -> Result<()> {
+        // A grow is a barrier (below): whatever was provisional is gone once it starts, so one that fails at any step leaves the committed head, the tract's old length with it (the devices may be longer: unclaimed zeros).
+        let r = self.grow_unmended(new_tract_blocks, now);
+        self.whole(r)
+    }
+
+    fn grow_unmended(&mut self, new_tract_blocks: u64, now: i64) -> Result<()> {
         // A lazy open's walk first: a write needs the live set (see open_lazy).
         self.settle()?;
         let old_len = self.tract.len;
@@ -1110,6 +1270,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             .ok_or_else(|| Error::Corrupt("grow on pre-genesis vault".into()))?
             .clone();
         self.hamt = Hamt::from_root(head.hamt_hash, head.hamt_lba);
+        self.unlinked_applied = false;
         self.tract.plow = head.plow;
         self.pending_reap = None;
         // TREE-ONLY rewalk, the open's own (2026-09-12): nodes and leaves read and verified, furrows and extent runs marked live by position unread.
@@ -1218,6 +1379,12 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
 
     /// Grow WITHOUT the barrier reload — for the one caller whose in-RAM index is MORE authoritative than the committed head: the repair open, whose prunes exist only in RAM. The normal grow discards RAM state and re-walks the committed head STRICTLY, which on a vault mid-repair (a) resurrects the pruned danglings and (b) fails Seal on them — the 2026-08-25 loop where the "repaired" vault re-pruned the same 84 pointers every boot while the disk never changed. Here the pruned hamt + its live set ride across the grow untouched; the trailing commit flushes them into the fresh clean region, landing the repair durably. Sound ONLY when the caller guarantees the RAM state is clean-by-construction (no half-applied put) — the repair open is exactly that.
     pub(crate) fn grow_preserving(&mut self, new_tract_blocks: u64, now: i64) -> Result<()> {
+        // One that fails at any step leaves the committed head, as a grow does: what the open unlinked is kept apart from the index (`unlinked`) and the next commit unlinks it again, so nothing of the repair is lost with the index in RAM, and no length is left in RAM that no entry records.
+        let r = self.grow_preserving_unmended(new_tract_blocks, now);
+        self.whole(r)
+    }
+
+    fn grow_preserving_unmended(&mut self, new_tract_blocks: u64, now: i64) -> Result<()> {
         // A lazy open's walk first: a write needs the live set (see open_lazy).
         self.settle()?;
         let old_len = self.tract.len;
@@ -1241,9 +1408,33 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     /// Flush the index, append the next generation, recompute the fence. The transaction commit point — everything before this is provisional.
     ///
     /// Fence deadlock escape: flushing needs tract appends; appends can be fenced; raising the fence needs generations. HEARTBEAT generations break the cycle — spine entries re-asserting the committed head, written into the (unfenced) ring region, sliding old entries out of the K-window.
+    ///
+    /// All or nothing in RAM as on the device. A commit refused for want of room (Fenced, TractFull) leaves the index as it stood, for its caller's ladder. One that fails any other way (a device that refuses or fails a write, a block that does not read) leaves the engine at the committed head (`restore_head`): the newest entry that landed, which is this commit's own where it was the upkeep after it that failed (a residence's erase, a root entry).
+    /// Until 2026-12-11 a failed write left the index in RAM naming the blocks that never landed, and every read failed until the vault was opened again.
     pub fn commit(&mut self, now: i64) -> Result<()> {
+        self.commit_told(now).1
+    }
+
+    /// [`Self::commit`], and whether its spine entry landed. An error after the entry landed is the upkeep's (the fence's read back, a residence's erase, a root entry): the generation is committed all the same, and a caller that keeps something in RAM beside the index (the extents' table) must take it as committed.
+    fn commit_told(&mut self, now: i64) -> (bool, Result<()>) {
         // A lazy open's walk first: a write needs the live set (see open_lazy).
-        self.settle()?;
+        if let Err(e) = self.settle() {
+            return (false, Err(e));
+        }
+        let mut landed = false;
+        let r = self.commit_unmended(now, &mut landed);
+        (landed, self.whole_unless_refused(r))
+    }
+
+    fn commit_unmended(&mut self, now: i64, landed: &mut bool) -> Result<()> {
+        // The pointers the open unlinked, where a reload of the head has brought them back.
+        if !self.unlinked_applied && !self.unlinked.is_empty() {
+            let Self { ring, tract, hamt, unlinked, .. } = &mut *self;
+            for (route, hash, lba) in unlinked.iter() {
+                hamt.prune(ring.mirror(), tract, route, (*hash, *lba))?;
+            }
+            self.unlinked_applied = true;
+        }
         // Where the kernels lie now, before the flush: a rewrite of one (see `kernels_for_commit`) is flushed with everything else.
         let kernels = self.kernels_for_commit()?;
         let mut attempts = 0u64;
@@ -1253,11 +1444,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
                 hamt.flush(ring.mirror(), tract, live)
             };
             match r {
-                Ok(x) => {
-                    let Self { hamt, live, .. } = self;
-                    live.apply(hamt.take_delta());
-                    break x;
-                }
+                Ok(x) => break x,
                 Err(Error::Fenced(_)) if attempts <= FENCE_K + 2 => {
                     attempts += 1;
                     self.append_heartbeat(now)?;
@@ -1270,13 +1457,18 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         if let Some(r) = self.pending_reap.take() {
             self.tract.reap = r;
         }
-        let head = self
-            .ring
-            .head()
-            .ok_or_else(|| Error::Corrupt("commit on pre-genesis vault".into()))?;
+        let (head_gen, head_hash) = {
+            let head = self
+                .ring
+                .head()
+                .ok_or_else(|| Error::Corrupt("commit on pre-genesis vault".into()))?;
+            (head.gen, head.body_hash())
+        };
+        // The delta applied only now, with every refusal and every staging behind it and the entry's write next: the entry records the live count, and what each position was is kept for a write that fails.
+        let applied = self.live.apply_kept(self.hamt.take_delta());
         let entry = SpineEntry {
-            gen: head.gen + 1,
-            prev_hash: head.body_hash(),
+            gen: head_gen + 1,
+            prev_hash: head_hash,
             ring_log2: self.ring.ring_log2(),
             tract_blocks: self.tract.len,
             hamt_hash: root_hash,
@@ -1287,12 +1479,20 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             eagle_time: now,
             kernels,
         };
-        self.ring.append(&entry)?;
+        if let Err(e) = self.ring.append(&entry) {
+            // The entry did not land: the live set is the head's again, and the rest of the engine with it, whatever kind of error the device gave.
+            self.live.unapply(applied);
+            self.restore_head()?;
+            return Err(e);
+        }
+        // Landed: this is the committed head from here.
+        *landed = true;
+        self.head_reap = self.tract.reap;
         self.pending_kernels = None;
+        self.unlinked = Vec::new();
 
         // Fence: the last K generations stay fully restorable.
-        let fences = self.ring.recent_fences(FENCE_K)?;
-        self.tract.fence_limit = fence_from(&fences);
+        self.refence()?;
 
         // Migrating profile: the residences' upkeep, and the move when the residency is served.
         self.tend_residence(now)
@@ -1369,6 +1569,11 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     /// - Activating the active kernel changes nothing in the spine.
     /// - A try-once mark naming `hash` ([`RootEntry::tried`]) is dropped in every case above, the last too: activating a kernel a boot tried and gave up on is how it is tried again.
     pub fn activate_kernel(&mut self, hash: &[u8; 32], sig: vsf::types::VsfType, now: i64) -> Result<()> {
+        let r = self.activate_kernel_unmended(hash, sig, now);
+        self.whole(r)
+    }
+
+    fn activate_kernel_unmended(&mut self, hash: &[u8; 32], sig: vsf::types::VsfType, now: i64) -> Result<()> {
         if !is_signature(&sig) {
             return Err(Error::Corrupt("a kernel's signature must be one of VSF's signature types".into()));
         }
@@ -1583,6 +1788,11 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     /// 2. The all-survive worst-case sizing is replaced by ACTUAL survivor counts from the LiveSet (no device I/O) — a dead-heavy window stages nearly nothing, so even clean ≈ 0 makes progress.
     /// Returns the windows reaped. Err(TractFull) = a live block sits hard against the reap with no staging room — genuinely full of live data: grow or refuse (the rescue only ever helps dead-heavy occupancy). Each retiring commit re-fences honestly, so the loop's comfort check reads the true post-rescue budget.
     pub fn rescue(&mut self, now: i64) -> Result<u64> {
+        let r = self.rescue_unmended(now);
+        self.whole_unless_refused(r)
+    }
+
+    fn rescue_unmended(&mut self, now: i64) -> Result<u64> {
         // A lazy open's walk first: a write needs the live set (see open_lazy).
         self.settle()?;
         // Survivors leave the retiring commit's few blocks clean (`reap_reserve`).
@@ -1633,8 +1843,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             self.commit(now)?;
             windows += 1;
         }
-        let fences = self.ring.recent_fences(FENCE_K)?;
-        self.tract.fence_limit = fence_from(&fences);
+        self.refence()?;
         Ok(windows)
     }
 
@@ -1643,6 +1852,11 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     /// One bounded window per call (at most RECLAIM_WINDOW_MAX blocks, and at most half the clean space so the retiring flush always has room), so an op arriving mid-step waits for one small window; the embedder calls again only while it stays idle.
     /// Wants clean space of at least an eighth of the tract, and dead space under the quarter that maybe_reap acts on inline.
     pub fn reclaim_ahead(&mut self, now: i64) -> Result<Reclaim> {
+        let r = self.reclaim_ahead_unmended(now);
+        self.whole_unless_refused(r)
+    }
+
+    fn reclaim_ahead_unmended(&mut self, now: i64) -> Result<Reclaim> {
         // A lazy open's walk first: a write needs the live set (see open_lazy).
         self.settle()?;
         let len = self.tract.len;
@@ -1669,7 +1883,8 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     pub fn reap_one_window(&mut self, now: i64) -> Result<bool> {
         // A lazy open's walk first: a write needs the live set (see open_lazy).
         self.settle()?;
-        self.reap_one_window_capped(now, u64::MAX)
+        let r = self.reap_one_window_capped(now, u64::MAX);
+        self.whole_unless_refused(r)
     }
 
     /// [`reap_one_window`](Self::reap_one_window) with the window held to at most `cap` blocks — the idle-edge reclaim's bounded step.
@@ -1744,8 +1959,14 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             kernels: head.kernels.clone(),
         };
         self.ring.append(&entry)?;
+        self.refence()
+    }
+
+    /// The fence from the ring's newest entries, and kept as the head's (`head_fence`): called as each entry lands and when the open's walk is done.
+    fn refence(&mut self) -> Result<()> {
         let fences = self.ring.recent_fences(FENCE_K)?;
         self.tract.fence_limit = fence_from(&fences);
+        self.head_fence = self.tract.fence_limit;
         Ok(())
     }
 
@@ -1756,7 +1977,8 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         self.settle()?;
         {
             let Self { ring, tract, hamt, live, .. } = self;
-            hamt.put_legacy_direct_for_tests(ring.mirror(), tract, live, key, value)?;
+            let r = hamt.put_legacy_direct_for_tests(ring.mirror(), tract, live, key, value);
+            self.whole(r)?;
         }
         self.commit(now)
     }
