@@ -1,6 +1,7 @@
 //! The host profile's bytes on the device, held still: a vault made by a fixed run of calls is the same image, byte for byte, as the engine made before the root ring, the residences in the tract and the kernel's place were built (the owner, 2026-12-10: every existing vault is the host profile and must keep opening and working unchanged).
 //!
-//! The run stays clear of the reap on purpose: a reap's owners are walked in a hash table's order, which is not the same from run to run, and the image would differ for a reason that is not a format change.
+//! The run stays clear of a reap of furrows on purpose: their owners are walked in a hash table's order, which is not the same from run to run, and the image would differ for a reason that is not a format change.
+//! It does run one reap window (16 blocks, by the dead-space trigger), over lone values and nodes.
 
 use manifestus::{DeletePolicy, FileDev, Mirror, Vault, HOST_RING_LOG2};
 use tempfile::TempDir;
@@ -45,6 +46,7 @@ fn make(pa: &std::path::Path, pb: &std::path::Path) {
 }
 
 /// BLAKE3 of a copy's whole image (the two copies are the same image), captured from the engine at 01f367f (2026-12-10, before the change).
+/// Still the image with the packs in the engine (2026-12-13): the run's reap window packs nothing unless the embedder turns packing on (`Vault::set_packing`), and this run does not. With it on the image is another from that window on.
 const IMAGE: [u8; 32] = [49, 143, 17, 254, 93, 243, 229, 130, 178, 243, 72, 104, 113, 8, 33, 202, 179, 175, 213, 121, 62, 169, 45, 21, 92, 65, 248, 217, 194, 90, 43, 232];
 
 #[test]

@@ -17,6 +17,9 @@ use vsf::types::{EtType, VsfType};
 
 pub const SCHEMA_NODE: &str = "manifestus.hamt";
 pub const SCHEMA_LONE: &str = "manifestus.lone";
+/// Several small values in one block ([`TractDoc::Pack`]): the reap's rewrite of lone values that are neighbours under one index node, as many whole entries as fit, the block blank after the last.
+/// Named by that one node alone, from each slot whose key it holds, so the index stays a tree.
+pub const SCHEMA_PACK: &str = "manifestus.pack";
 pub const SCHEMA_EXTENT: &str = "manifestus.extent";
 /// Legacy per-lba leaf format — decoded for migration, never written. The reap rewrites such values into extent form the first time it touches one of their blocks.
 pub const SCHEMA_DIRECT: &str = "manifestus.direct";
@@ -39,6 +42,30 @@ fn chunk(key: &[u8; 32], depth: u8) -> u8 {
     let hi = (key[byte] as u16) << 8;
     let lo = if byte + 1 < 32 { key[byte + 1] as u16 } else { 0 };
     (((hi | lo) >> (11 - off)) & 0x1F) as u8
+}
+
+/// The key of entry `n` of the ordered sequence `family` names (a hash of the sequence's name, the writer's): consecutive entries are leaves of one index node, so the reap packs them into shared blocks ([`SCHEMA_PACK`]).
+/// A key is routed five bits a level from its top, so this lays `n` out there: one chunk of the family, one chunk that says how many base-32 digits `n` has less one, the digits from the highest, and the family's own chunks after them.
+/// Entries with the same count of digits share every chunk but the last digit's, so 32 in a row sit under one node, and the path is as deep as `n` is long (two nodes for the first 32 entries, one more each time the count grows 32-fold), never the 13 a fixed-width number would cost every entry.
+/// The family's chunks after the digits keep two sequences apart as keys: they part at the first chunk past the digits where their names differ. Two families whose first chunk is the same share their digit nodes, each slot then a node parting the two, and neither packs; they stay correct.
+pub fn ordered_key(family: &[u8; 32], n: u64) -> [u8; 32] {
+    // The base-32 digits of `n` less one: 0 for n under 32, 12 at most (64 bits are 13 digits).
+    let mut last = 0u8;
+    while last < 12 && n >> (5 * (last as u32 + 1)) != 0 {
+        last += 1;
+    }
+    let mut key = route_with_chunk([0u8; 32], 0, chunk(family, 0));
+    key = route_with_chunk(key, 1, last);
+    for i in 0..=last {
+        key = route_with_chunk(key, 2 + i, ((n >> (5 * (last - i) as u32)) & 0x1F) as u8);
+    }
+    // The family's chunks from its second, as far as the key has whole chunks left (the 52nd is one bit of the key and is left zero).
+    let mut from = 1u8;
+    for depth in 3 + last..MAX_DEPTH - 1 {
+        key = route_with_chunk(key, depth, chunk(family, from));
+        from += 1;
+    }
+    key
 }
 
 /// (lba, hp) pairs the vault must add to / remove from its live map. Accumulated across operations, drained by `take_delta`.
@@ -115,13 +142,15 @@ fn route_with_chunk(mut base: [u8; 32], depth: u8, slot: u8) -> [u8; 32] {
 /// A bitset rather than a map or a sorted list: its size is fixed by the tract's geometry (one bit a block, 1/32768 of the device), a mark is O(1), and a linear scan over the reached list would be quadratic in the index.
 pub struct Visited {
     bits: Vec<u64>,
+    /// The reached positions that hold a pack, one bit a block: a pack is arrived at once for each slot of its node that names it ([`Self::reach_pack`]).
+    packs: Vec<u64>,
     /// The tract extents the walk has met, each one's run marked reached: what the vault holds its table and the tract's held runs from.
     pub extents: Vec<RawExtent>,
 }
 
 impl Visited {
     pub fn new(tract_len: u64) -> Self {
-        Self { bits: alloc::vec![0; (tract_len as usize).div_ceil(1 << 6)], extents: Vec::new() }
+        Self { bits: alloc::vec![0; (tract_len as usize).div_ceil(1 << 6)], packs: alloc::vec![0; (tract_len as usize).div_ceil(1 << 6)], extents: Vec::new() }
     }
 
     /// A tract extent met by the walk: every block of its run marked reached, and the extent recorded.
@@ -154,9 +183,31 @@ impl Visited {
         Ok(())
     }
 
+    /// An arrival at the pack at `lba`: true at the first, which marks it reached (Corrupt when something else already reached the position); false at each later one.
+    /// The one exception to a block having one pointer: a pack is named from several slots of one node, and the caller holds each arrival to that node's path ([`pack_entry_at`]), so no second node can arrive here unnoticed.
+    fn reach_pack(&mut self, lba: u64) -> Result<bool> {
+        let word = (lba >> 6) as usize;
+        let mask = 1u64 << (lba & ((1 << 6) - 1));
+        if self.packs[word] & mask != 0 {
+            return Ok(false);
+        }
+        self.reach(lba)?;
+        self.packs[word] |= mask;
+        Ok(true)
+    }
+
+    /// An arrival at the block a pointer names: [`Self::reach_pack`] for a pack, [`Self::reach`] (always the first, or Corrupt) for anything else, a zeroed block too.
+    fn arrive(&mut self, lba: u64, doc: Option<&TractDoc>) -> Result<bool> {
+        match doc {
+            Some(TractDoc::Pack { .. }) => self.reach_pack(lba),
+            _ => self.reach(lba).map(|()| true),
+        }
+    }
+
     /// Take back a mark [`Self::reach`] made: a walk step that refused undoes its own marks, so the same step asked again meets the same refusal and no other (`Hamt::walk_tree_step`).
     fn unreach(&mut self, lba: u64) {
         self.bits[(lba >> 6) as usize] &= !(1u64 << (lba & ((1 << 6) - 1)));
+        self.packs[(lba >> 6) as usize] &= !(1u64 << (lba & ((1 << 6) - 1)));
     }
 }
 
@@ -169,6 +220,19 @@ fn node_at_depth(node: &Node, lba: u64, depth: u8) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// The entry of the pack at `lba` that the pointer at `route`, `depth` names: the pack must say it lies at that depth, under the node that path leads to, and hold a key for the slot the pointer is in.
+/// This is what keeps the index a tree with a pack in it: every pointer at a pack is proven to sit in the one node on the pack's own path, so no other node can name it.
+fn pack_entry_at<'a>(entries: &'a [([u8; 32], Vec<u8>)], pack_depth: u8, lba: u64, route: &[u8; 32], depth: u8) -> Result<&'a ([u8; 32], Vec<u8>)> {
+    if pack_depth != depth {
+        return Err(Error::Corrupt(format!("pack at tract lba {lba} claims depth {pack_depth} on a path at depth {depth}")));
+    }
+    // `depth` is 1 or more here: a pack's own depth is (decode_doc), and the two are equal.
+    entries
+        .iter()
+        .find(|e| (0..depth).all(|d| chunk(&e.0, d) == chunk(route, d)))
+        .ok_or_else(|| Error::Corrupt(format!("a slot names the pack at tract lba {lba}, which holds no key of that slot")))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -198,6 +262,9 @@ impl Node {
 enum TractDoc {
     Node(Node),
     Lone { key: [u8; 32], value: Vec<u8> },
+    /// Several lone values the reap wrote into one block ([`SCHEMA_PACK`]), each the leaf of its own slot of the one node at `depth - 1` on its key's path.
+    /// An entry is the value under its key for as long as that node's slot for the key names this block; an entry whose slot names something else, or nothing, is a value since written again or deleted, and is dropped when the reap next moves the block.
+    Pack { depth: u8, entries: Vec<([u8; 32], Vec<u8>)> },
     /// Extent leaf: the value's furrows as (start, count) runs — any size, one block.
     Extent { key: [u8; 32], size: u64, runs: Vec<(u64, u64)> },
     /// Legacy per-lba leaf. Read-only; rewritten as Extent by the reap.
@@ -213,11 +280,18 @@ pub struct Hamt {
     delta: Delta,
     /// Swaps performed by repoint since construction. A relocation that repoints NOTHING is a lost parent — the silent no-op behind the 2026-08-24 field loss (214 live blocks, danglings at reused positions); callers compare before/after and refuse to orphan.
     repoint_hits: u64,
+    /// A pack whose pointer the step below has just taken out of a slot (a put over one of its keys, a delete of one): the node that held the slot checks, as the step returns to it, whether any other slot of it still names the pack, and records the pack as no longer live when none does ([`Self::pack_unnamed`]).
+    pack_left: Option<([u8; 32], u64)>,
+    /// [`Self::pack_unnamed`] found the pack's last pointer gone.
+    pack_dropped: bool,
+    /// Whether the reap writes neighbouring lone values into shared blocks ([`Self::reap_small`]); off unless the vault's embedder asks ([`crate::Vault::set_packing`]).
+    /// Off, the reap writes no pack that was not one already, so a vault nobody asked to pack stays readable by engines from before the packs; a pack is read, written over, deleted from and moved the same either way.
+    pub packing: bool,
 }
 
 impl Hamt {
     pub fn empty() -> Self {
-        Self { root: None, arena: Vec::new(), delta: Delta::default(), repoint_hits: 0 }
+        Self { root: None, arena: Vec::new(), delta: Delta::default(), repoint_hits: 0, pack_left: None, pack_dropped: false, packing: false }
     }
 
     /// Resume from a committed root (spine entry's hamt_root). All-zero hash = empty index (genesis convention).
@@ -227,7 +301,7 @@ impl Hamt {
         } else {
             Some(Child::Committed { hash, lba })
         };
-        Self { root, arena: Vec::new(), delta: Delta::default(), repoint_hits: 0 }
+        Self { root, arena: Vec::new(), delta: Delta::default(), repoint_hits: 0, pack_left: None, pack_dropped: false, packing: false }
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -301,6 +375,10 @@ impl Hamt {
                         }
                         TractDoc::Lone { key: k, value } => {
                             return Ok(if &k == key { Located::Lone(value) } else { Located::Absent });
+                        }
+                        // The slot led here, so the pack's entry under the key, if it holds one, is the value: an entry written over or deleted since has no slot that leads here.
+                        TractDoc::Pack { entries, .. } => {
+                            return Ok(pack_value(&entries, key).map_or(Located::Absent, Located::Lone));
                         }
                         TractDoc::Direct { key: k, size, furrows } => {
                             if &k != key {
@@ -398,6 +476,11 @@ impl Hamt {
                             out[i] = Located::Lone(value.clone());
                         }
                     }
+                    Some(TractDoc::Pack { entries, .. }) => {
+                        if let Some(v) = pack_value(entries, &keys[i]) {
+                            out[i] = Located::Lone(v);
+                        }
+                    }
                     Some(TractDoc::Direct { key, size, furrows }) => {
                         if key == &keys[i] {
                             furrows_fit(*size, furrows.len())?;
@@ -468,6 +551,7 @@ impl Hamt {
         let added_mark = self.delta.added.len();
         let removed_mark = self.delta.removed.len();
         let r = self.put_inner(mirror, tract, live, key, value, furrows_always);
+        self.pack_left = None;
         if r.is_err() {
             self.delta.added.truncate(added_mark);
             self.delta.removed.truncate(removed_mark);
@@ -525,7 +609,7 @@ impl Hamt {
 
         // Thread the new leaf into the trie (COW path).
         let root = self.root.clone();
-        let new_root = self.insert_child(mirror, tract, root, 0, key, Child::Committed { hash: leaf_hash, lba: leaf_lba })?;
+        let new_root = self.insert_child(mirror, tract, live, root, 0, key, Child::Committed { hash: leaf_hash, lba: leaf_lba })?;
         self.root = Some(new_root);
         Ok(())
     }
@@ -534,7 +618,8 @@ impl Hamt {
     fn insert_child<A: BlockDev, B: BlockDev>(
         &mut self,
         mirror: &mut Mirror<A, B>,
-        tract: &Tract,
+        tract: &mut Tract,
+        live: &dyn Liveness,
         slot: Option<Child>,
         depth: u8,
         key: &[u8; 32],
@@ -545,8 +630,9 @@ impl Hamt {
             Some(Child::Dirty(idx)) => {
                 let c = chunk(key, depth) as usize;
                 let sub = self.arena[idx].children[c].clone();
-                let new_sub = self.insert_child(mirror, tract, sub, depth + 1, key, leaf)?;
+                let new_sub = self.insert_child(mirror, tract, live, sub, depth + 1, key, leaf)?;
                 self.arena[idx].children[c] = Some(new_sub);
+                self.pack_unnamed(idx);
                 Ok(Child::Dirty(idx))
             }
             Some(Child::Committed { hash, lba }) => {
@@ -562,8 +648,9 @@ impl Hamt {
                         self.arena.push(node);
                         let c = chunk(key, depth) as usize;
                         let sub = self.arena[idx].children[c].clone();
-                        let new_sub = self.insert_child(mirror, tract, sub, depth + 1, key, leaf)?;
+                        let new_sub = self.insert_child(mirror, tract, live, sub, depth + 1, key, leaf)?;
                         self.arena[idx].children[c] = Some(new_sub);
+                        self.pack_unnamed(idx);
                         // The committed version is superseded once we flush; record now (flush commits the batch).
                         self.delta.removed.push((lba, hash));
                         Ok(Child::Dirty(idx))
@@ -579,12 +666,39 @@ impl Hamt {
                         // Key collision on the path so far: split — push internals until the chunks diverge.
                         Ok(self.split(depth, (k, Child::Committed { hash, lba }), (*key, leaf)))
                     }
+                    // A pack in the slot: this slot's pointer at it goes either way, and the node above settles whether the pack is still named ([`Self::pack_unnamed`]).
+                    TractDoc::Pack { depth: pack_depth, entries } => {
+                        let (k, v) = pack_entry_at(&entries, pack_depth, lba, key, depth)?.clone();
+                        if &k == key {
+                            // Written over: the entry stands in the pack, named by nothing, until the reap moves the pack without it.
+                            self.pack_left = Some((hash, lba));
+                            return Ok(leaf);
+                        }
+                        // Another key of this slot: the pack's entry here becomes a lone value of its own, so the node that parts the two keys names a block nothing else names, and the pack keeps its one node.
+                        let lone = encode_lone(&k, &v);
+                        let at = tract.append(mirror, live, core::slice::from_ref(&lone))?[0];
+                        let h = sealed_hp(&lone).unwrap();
+                        self.delta.added.push((at, h));
+                        self.pack_left = Some((hash, lba));
+                        Ok(self.split(depth, (k, Child::Committed { hash: h, lba: at }), (*key, leaf)))
+                    }
                     // A tract extent under the key: never overwritten by a put (its blocks are held or live by the vault's table, which a put knows nothing of); `raw_put` replaces one extent's leaf by another's before it comes here.
                     TractDoc::Raw(x) if &x.key == key => Err(raw_not_a_value()),
                     TractDoc::Raw(x) => Ok(self.split(depth, (x.key, Child::Committed { hash, lba }), (*key, leaf))),
                     TractDoc::Furrow { .. } => Err(Error::Corrupt("furrow in index position".into())),
                 }
             }
+        }
+    }
+
+    /// The step below took a pack's pointer out of a slot of the node at `idx` ([`Self::pack_left`]): with no other slot of the node naming it, the pack is no longer live.
+    /// Only this node can name it (a pack has one node, [`pack_entry_at`]), so its slots are the whole count.
+    fn pack_unnamed(&mut self, idx: usize) {
+        let Some((hash, lba)) = self.pack_left.take() else { return };
+        let named = self.arena[idx].children.iter().flatten().any(|c| matches!(c, Child::Committed { hash: h, lba: l } if *h == hash && *l == lba));
+        if !named {
+            self.delta.removed.push((lba, hash));
+            self.pack_dropped = true;
         }
     }
 
@@ -622,8 +736,22 @@ impl Hamt {
             return Ok(false);
         };
         // A tract extent is removed by the vault's own call, which frees its blocks; a delete of its key is refused.
-        if let Some(TractDoc::Raw(_)) = read_doc(mirror, tract, lba, &hash)? {
+        let doc = read_doc(mirror, tract, lba, &hash)?;
+        if let Some(TractDoc::Raw(_)) = doc {
             return Err(raw_not_a_value());
+        }
+        // A key held in a pack: its slot's pointer is unlinked, and the pack stays live while another slot of its node names it.
+        // ZeroIsErase zeroes the pack only when this was its last key: until then the entry's bytes stand in the block, as its neighbours' must (the one place a delete under that policy leaves a value's bytes; the reap's next move of the pack writes it without them).
+        if let Some(TractDoc::Pack { .. }) = doc {
+            self.pack_left = Some((hash, lba));
+            self.pack_dropped = false;
+            let r = self.prune(mirror, tract, key, (hash, lba));
+            self.pack_left = None;
+            r?;
+            if self.pack_dropped && policy == crate::DeletePolicy::ZeroIsErase {
+                tract.zero_delete(mirror, lba)?;
+            }
+            return Ok(true);
         }
         self.remove_leaf_blocks(mirror, tract, lba, &hash)?;
         // ZeroIsErase only (see crate::DeletePolicy — a true erase solely on engine-owned NAND where erased == zero): everywhere else the zero-write erases nothing (CoW snapshots + vendor FTLs keep the bytes), frees nothing (the unlink + reap below is the reclamation), and costs a full-value write of wear. UnlinkOnly's crash window is BENIGNLY different: a crash before the retiring commit leaves the old head pointing at INTACT blocks — the value simply survives, re-deletable — instead of the legal zeroed-leaf state.
@@ -681,6 +809,7 @@ impl Hamt {
                 let sub = self.arena[idx].children[c].clone();
                 let new_sub = self.prune_child(mirror, tract, sub, depth + 1, route, old)?;
                 self.arena[idx].children[c] = new_sub;
+                self.pack_unnamed(idx);
                 Ok(Some(Child::Dirty(idx)))
             }
             Some(Child::Committed { hash, lba }) => {
@@ -698,6 +827,7 @@ impl Hamt {
                         let sub = self.arena[idx].children[c].clone();
                         let new_sub = self.prune_child(mirror, tract, sub, depth + 1, route, old)?;
                         self.arena[idx].children[c] = new_sub;
+                        self.pack_unnamed(idx);
                         Ok(Some(Child::Dirty(idx)))
                     }
                     _ => Ok(Some(Child::Committed { hash, lba })), // a leaf that isn't the target
@@ -744,6 +874,9 @@ impl Hamt {
                         | TractDoc::Extent { key: k, .. }
                         | TractDoc::Raw(RawExtent { key: k, .. }) => {
                             return Ok(if &k == key { Some((lba, hash)) } else { None });
+                        }
+                        TractDoc::Pack { entries, .. } => {
+                            return Ok(entries.iter().any(|e| &e.0 == key).then_some((lba, hash)));
                         }
                         TractDoc::Furrow { .. } => return Err(Error::Corrupt("furrow in index position".into())),
                     }
@@ -825,7 +958,7 @@ impl Hamt {
         let lba = tract.append(mirror, live, core::slice::from_ref(&leaf))?[0];
         let hash = sealed_hp(&leaf).unwrap();
         let root = self.root.clone();
-        let new_root = self.insert_child(mirror, tract, root, 0, &x.key, Child::Committed { hash, lba })?;
+        let new_root = self.insert_child(mirror, tract, live, root, 0, &x.key, Child::Committed { hash, lba })?;
         self.root = Some(new_root);
         self.delta.added.push((lba, hash));
         Ok(())
@@ -898,7 +1031,7 @@ impl Hamt {
         let root = self.root.clone();
         if let Some(Child::Committed { hash, lba }) = root {
             let mut visited = Visited::new(tract.len);
-            self.walk_keys_child(mirror, tract, lba, &hash, 0, &mut visited, out)?;
+            self.walk_keys_child(mirror, tract, lba, &hash, [0u8; 32], 0, &mut visited, out)?;
         }
         Ok(())
     }
@@ -910,6 +1043,7 @@ impl Hamt {
         tract: &Tract,
         lba: u64,
         hash: &[u8; 32],
+        route: [u8; 32],
         depth: u8,
         visited: &mut Visited,
         out: &mut Vec<[u8; 32]>,
@@ -917,17 +1051,19 @@ impl Hamt {
         let Some(doc) = read_doc(mirror, tract, lba, hash)? else {
             return Ok(()); // fast-deleted leaf behind a stale pointer — not live, walk_live's repair path owns reporting it
         };
-        visited.reach(lba)?;
+        visited.arrive(lba, Some(&doc))?;
         match doc {
             TractDoc::Node(node) => {
                 node_at_depth(&node, lba, depth)?;
-                for c in node.children.iter() {
+                for (slot, c) in node.children.iter().enumerate() {
                     if let Some(Child::Committed { hash, lba }) = c {
                         let (h, l) = (*hash, *lba);
-                        self.walk_keys_child(mirror, tract, l, &h, depth + 1, visited, out)?;
+                        self.walk_keys_child(mirror, tract, l, &h, route_with_chunk(route, depth, slot as u8), depth + 1, visited, out)?;
                     }
                 }
             }
+            // The key of the slot that led here, once for each slot of the node that names the pack: the pack's other entries are values written over or deleted since.
+            TractDoc::Pack { depth: pack_depth, entries } => out.push(pack_entry_at(&entries, pack_depth, lba, &route, depth)?.0),
             TractDoc::Lone { key, .. }
             | TractDoc::Extent { key, .. }
             | TractDoc::Direct { key, .. } => out.push(key),
@@ -966,14 +1102,20 @@ impl Hamt {
         stale: &mut Vec<StalePointer>,
     ) -> Result<()> {
         let doc = read_doc(mirror, tract, lba, hash)?;
-        visited.reach(lba)?;
+        let first = visited.arrive(lba, doc.as_ref())?;
         let Some(doc) = doc else {
             // Fast-deleted leaf behind a stale pointer: not live — and report it so resume can unlink it before the slot is ever reused.
             stale.push(StalePointer { route, hash: *hash, lba });
             return Ok(());
         };
-        out.push((lba, *hash));
+        // A pack is one live block however many slots of its node name it.
+        if first {
+            out.push((lba, *hash));
+        }
         match doc {
+            TractDoc::Pack { depth: pack_depth, entries } => {
+                pack_entry_at(&entries, pack_depth, lba, &route, depth)?;
+            }
             TractDoc::Node(node) => {
                 node_at_depth(&node, lba, depth)?;
                 for (slot, c) in node.children.iter().enumerate() {
@@ -1073,16 +1215,26 @@ impl Hamt {
         let mut pending: Option<u64> = None;
         let mut step = || -> Result<()> {
             for (&(lba, hash, route, depth), buf) in part.iter().zip(&blocks) {
-                visited.reach(lba)?;
-                pending = Some(lba);
-                let Some(doc) = doc_of(buf, lba, &hash, tract.len)? else {
+                // Decoded before the position is marked: a pack is arrived at once for each slot of its node that names it, and only its first arrival marks it and counts it live.
+                // A block that fails here has marked nothing, so the step's undoing below has nothing of it to take back.
+                let doc = doc_of(buf, lba, &hash, tract.len)?;
+                let first = visited.arrive(lba, doc.as_ref())?;
+                if first {
+                    pending = Some(lba);
+                }
+                let Some(doc) = doc else {
                     stale.push(StalePointer { route, hash, lba });
                     pending = None;
                     continue;
                 };
-                out.push((lba, hash));
+                if first {
+                    out.push((lba, hash));
+                }
                 pending = None;
                 match doc {
+                    TractDoc::Pack { depth: pack_depth, entries } => {
+                        pack_entry_at(&entries, pack_depth, lba, &route, depth)?;
+                    }
                     TractDoc::Node(node) => {
                         node_at_depth(&node, lba, depth)?;
                         for (slot, c) in node.children.iter().enumerate() {
@@ -1195,11 +1347,31 @@ impl Hamt {
             Err(e) => return Err(e),
         };
         // A block reached twice, or a node at the wrong depth, is a pointer into a stranger's subtree (the reused-slot shape the repair exists for): the repair prunes that pointer and keeps the first arrival, as the inspector does.
-        if let Err(Error::Corrupt(reason)) = visited.reach(lba) {
-            dangling.push(DanglingPointer { route, hash: *hash, lba, key: None, reason });
-            return Ok(());
-        }
+        let first = match visited.arrive(lba, Some(&doc)) {
+            Ok(first) => first,
+            Err(Error::Corrupt(reason)) => {
+                dangling.push(DanglingPointer { route, hash: *hash, lba, key: None, reason });
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         match doc {
+            // A pack is live once, at the first slot that names it soundly; a slot it holds no key for, or a path it does not lie on, is that slot's pointer dangling.
+            TractDoc::Pack { depth: pack_depth, entries } => match pack_entry_at(&entries, pack_depth, lba, &route, depth) {
+                Ok(_) => {
+                    if first {
+                        out.push((lba, *hash));
+                    }
+                }
+                Err(Error::Corrupt(reason)) => {
+                    // The first arrival's mark taken back: a later slot that names the pack soundly is then its first.
+                    if first {
+                        visited.unreach(lba);
+                    }
+                    dangling.push(DanglingPointer { route, hash: *hash, lba, key: None, reason });
+                }
+                Err(e) => return Err(e),
+            },
             TractDoc::Node(node) => {
                 if let Err(Error::Corrupt(reason)) = node_at_depth(&node, lba, depth) {
                     dangling.push(DanglingPointer { route, hash: *hash, lba, key: None, reason });
@@ -1344,7 +1516,8 @@ impl Hamt {
                     continue;
                 }
                 let standalone = match decode_doc(buf)? {
-                    TractDoc::Lone { .. } => {
+                    // Lone values and packs of them: step 3 writes those that are neighbours under one node into shared blocks.
+                    TractDoc::Lone { .. } | TractDoc::Pack { .. } => {
                         lones.push((pos, hp));
                         true
                     }
@@ -1435,8 +1608,10 @@ impl Hamt {
 
         // 3. Standalone block moves: leaves first, then nodes (leaf repoints COW ancestor    nodes, superseding some — those are skipped, not moved). A block our own work    already retired (delta.removed) is garbage now.
         // Written out every REAP_CHUNK moves, as the furrows above: a window of lone values or leaves stages one block each.
+        // The small values first, packed where they are neighbours ([`Self::reap_small`]).
+        self.reap_small(mirror, tract, oracle, &lones, &held)?;
         let mut staged = 0usize;
-        for (pos, hp) in lones.into_iter().chain(leaves).chain(nodes) {
+        for (pos, hp) in leaves.into_iter().chain(nodes) {
             if self.delta.removed.iter().any(|&(l, h)| l == pos && h == hp) {
                 continue;
             }
@@ -1474,6 +1649,166 @@ impl Hamt {
         Ok(())
     }
 
+    /// The depth at which the pointer `ptr` (hash, position) sits on `key`'s path: one more than its node's, 0 when it is the root. None when the path does not hold it.
+    fn leaf_depth<A: BlockDev, B: BlockDev>(&mut self, mirror: &mut Mirror<A, B>, tract: &Tract, key: &[u8; 32], ptr: ([u8; 32], u64)) -> Result<Option<u8>> {
+        let mut current = match &self.root {
+            None => return Ok(None),
+            Some(c) => c.clone(),
+        };
+        let mut depth = 0u8;
+        loop {
+            let next = match current {
+                Child::Dirty(idx) => self.arena[idx].children[chunk(key, depth) as usize].clone(),
+                Child::Committed { hash, lba } => {
+                    if (hash, lba) == ptr {
+                        return Ok(Some(depth));
+                    }
+                    match read_doc(mirror, tract, lba, &hash)? {
+                        Some(TractDoc::Node(node)) => {
+                            node_at_depth(&node, lba, depth)?;
+                            node.children[chunk(key, depth) as usize].clone()
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+            };
+            match next {
+                None => return Ok(None),
+                Some(c) => {
+                    current = c;
+                    depth += 1;
+                }
+            }
+        }
+    }
+
+    /// The reap's move of a window's small values (lone values and packs of them, `small`, by position and seal): each still named by the index is written again at the plow, and those that are leaves of one node go into shared blocks in key order, as many whole entries as fit a block ([`SCHEMA_PACK`]; owner, 2026-12-13, of a ledger whose every line is a commit: "incorporate a compaction upon rotation so when the plow comes thru those get combined").
+    /// A value with no neighbour that fits beside it moves as the lone block it was; a pack's entries no slot names any more are left behind with it.
+    /// Each shared block is one step: written, then every key's slot swapped to it, then the liveness recorded, so an error leaves the blocks before it wholly moved and the rest where they were; a source pack is recorded as gone only when its last named entry has moved.
+    /// [`REAP_CHUNK`] source blocks are taken at a time, the bound on what this holds in memory, so neighbours that lie further apart in the window than that are not packed together.
+    fn reap_small<A: BlockDev, B: BlockDev, L: Liveness>(&mut self, mirror: &mut Mirror<A, B>, tract: &mut Tract, oracle: &L, small: &[(u64, [u8; 32])], held: &[(u64, Block)]) -> Result<()> {
+        struct Unit {
+            depth: u8,
+            key: [u8; 32],
+            value: Vec<u8>,
+            /// The block the index names for this key now, and its place in the part's list of sources.
+            from: (u64, [u8; 32]),
+            source: usize,
+        }
+        for part in small.chunks(REAP_CHUNK) {
+            let mut units: Vec<Unit> = Vec::new();
+            // Each source: the block as read when it is a lone value (moved as it is when it gets no neighbour), and the entries of it still to move.
+            let mut sources: Vec<(Option<Block>, usize)> = Vec::new();
+            for &(pos, hp) in part {
+                if self.delta.removed.iter().any(|&(l, h)| l == pos && h == hp) {
+                    continue;
+                }
+                let mut b = ZERO_BLOCK;
+                match held.binary_search_by_key(&pos, |e| e.0) {
+                    Ok(k) => b = held[k].1,
+                    Err(_) => tract.read(mirror, pos, &mut b)?,
+                }
+                if sealed_hp(&b) != Some(hp) {
+                    continue; // changed underneath us — retired by an earlier step
+                }
+                let source = sources.len();
+                match decode_doc(&b)? {
+                    TractDoc::Lone { key, value } => {
+                        // A lone value the index does not name on its key's path moves as before, and the move's own repair refuses it loudly.
+                        let depth = self.leaf_depth(mirror, tract, &key, (hp, pos))?.unwrap_or(0);
+                        units.push(Unit { depth, key, value, from: (pos, hp), source });
+                        sources.push((Some(b), 1));
+                    }
+                    TractDoc::Pack { depth, entries } => {
+                        let mut named = 0;
+                        for (key, value) in entries {
+                            if self.leaf_depth(mirror, tract, &key, (hp, pos))? == Some(depth) {
+                                units.push(Unit { depth, key, value, from: (pos, hp), source });
+                                named += 1;
+                            }
+                        }
+                        // LOUD ON MISS, as `repair_relocs`: a live pack no slot names is an index that lost its pointers, and retiring the window would lose the values.
+                        if named == 0 {
+                            return Err(Error::Corrupt(format!("no slot names the live pack at {pos} — refusing to orphan its values")));
+                        }
+                        sources.push((None, named));
+                    }
+                    _ => continue,
+                }
+            }
+            // Neighbours together: the same depth, then key order, which puts the keys of one node side by side (they share every chunk above it).
+            // Only where something may pack: with packing off and no pack met, each value moves alone in the order the window holds it, as it did before the packs (the blocks a reap writes are then the same blocks in the same places).
+            if self.packing || sources.iter().any(|s| s.0.is_none()) {
+                units.sort_by(|a, b| (a.depth, a.key).cmp(&(b.depth, b.key)));
+            }
+            let mut i = 0;
+            while i < units.len() {
+                // One shared block's worth from `i`: the keys under the same node as the first, while they fit.
+                let depth = units[i].depth;
+                let mut j = i + 1;
+                // With packing off only entries that already lay in packs are put together again.
+                let may = |u: &Unit| self.packing || sources[u.source].0.is_none();
+                if depth > 0 && may(&units[i]) {
+                    let room = pack_room(depth);
+                    let mut used = pack_entry_len(&units[i].key, &units[i].value);
+                    while j < units.len() && may(&units[j]) && units[j].depth == depth && (0..depth - 1).all(|d| chunk(&units[j].key, d) == chunk(&units[i].key, d)) {
+                        let n = pack_entry_len(&units[j].key, &units[j].value);
+                        if used + n > room {
+                            break;
+                        }
+                        used += n;
+                        j += 1;
+                    }
+                }
+                if j - i == 1 {
+                    let u = &units[i];
+                    match &sources[u.source].0 {
+                        // A lone value with no neighbour: the block as it was, at a new place.
+                        Some(b) => {
+                            let to = tract.append(mirror, oracle, core::slice::from_ref(b))?[0];
+                            self.repair_relocs(mirror, tract, &[Reloc { hp: u.from.1, from: u.from.0, to }])?;
+                            self.delta.added.push((to, u.from.1));
+                            self.delta.removed.push(u.from);
+                        }
+                        // A pack's entry with no neighbour left: a lone value again.
+                        None => {
+                            let lone = encode_lone(&u.key, &u.value);
+                            let to = tract.append(mirror, oracle, core::slice::from_ref(&lone))?[0];
+                            let h = sealed_hp(&lone).unwrap();
+                            self.replace_leaf(mirror, tract, &u.key, (u.from.1, u.from.0), (h, to))?;
+                            self.delta.added.push((to, h));
+                        }
+                    }
+                } else {
+                    let entries: Vec<([u8; 32], Vec<u8>)> = units[i..j].iter().map(|u| (u.key, u.value.clone())).collect();
+                    let pack = encode_pack(depth, &entries);
+                    let to = tract.append(mirror, oracle, core::slice::from_ref(&pack))?[0];
+                    let h = sealed_hp(&pack).unwrap();
+                    for u in &units[i..j] {
+                        self.replace_leaf(mirror, tract, &u.key, (u.from.1, u.from.0), (h, to))?;
+                    }
+                    self.delta.added.push((to, h));
+                    for u in &units[i..j] {
+                        if sources[u.source].0.is_some() {
+                            self.delta.removed.push(u.from);
+                        }
+                    }
+                }
+                // A source pack whose last named entry has now moved is no longer live.
+                for u in &units[i..j] {
+                    let s = &mut sources[u.source];
+                    s.1 -= 1;
+                    if s.0.is_none() && s.1 == 0 {
+                        self.delta.removed.push(u.from);
+                    }
+                }
+                i = j;
+            }
+            mirror.drain()?;
+        }
+        Ok(())
+    }
+
     // ======================================================================== index repair ===========================================================
 
     /// Apply block moves to the index: each moved block self-addresses (leaf → key, node → depth + route), so the repair is a directed descent, no reverse maps. Furrow moves never arrive here — the reap rebuilds their owner's extent list instead.
@@ -1504,6 +1839,14 @@ impl Hamt {
                 }
                 TractDoc::Furrow { .. } => {
                     return Err(Error::Corrupt("furrow move must be handled by the reap".into()));
+                }
+                // A pack moved as it is: every slot of its node that names it is swapped, each found on its own key's path.
+                TractDoc::Pack { entries, .. } => {
+                    for (key, _) in &entries {
+                        let root = self.root.clone();
+                        let new_root = self.repoint(mirror, tract, root, 0, key, u8::MAX, (r.hp, r.from), (r.hp, r.to))?;
+                        self.root = new_root;
+                    }
                 }
                 TractDoc::Node(node) => {
                     let root = self.root.clone();
@@ -1629,7 +1972,7 @@ impl Hamt {
         let hash = sealed_hp(&leaf).unwrap();
         self.delta.added.push((lba, hash));
         let root = self.root.clone();
-        let new_root = self.insert_child(mirror, tract, root, 0, key, Child::Committed { hash, lba })?;
+        let new_root = self.insert_child(mirror, tract, live, root, 0, key, Child::Committed { hash, lba })?;
         self.root = Some(new_root);
         Ok(())
     }
@@ -1695,6 +2038,35 @@ fn encode_lone(key: &[u8; 32], value: &[u8]) -> Block {
     put_field(&mut buf, &mut cursor, "v", VsfType::v(b'r', value.to_vec()));
     seal_block(&mut buf, body_start());
     buf
+}
+
+/// The bytes one entry takes in a pack: its two fields as [`encode_pack`] writes them.
+fn pack_entry_len(key: &[u8; 32], value: &[u8]) -> usize {
+    let name = |n: &str| VsfType::d(vsf::Ascii::name(n)).flatten().len();
+    name("key") + VsfType::hp(key.to_vec()).flatten().len() + name("v") + VsfType::v(b'r', value.to_vec()).flatten().len()
+}
+
+/// The bytes a pack at `depth` holds for its entries: the block less its envelope and its depth field.
+fn pack_room(depth: u8) -> usize {
+    let (_, cursor) = begin_block(SCHEMA_PACK);
+    BLOCK - cursor - VsfType::d(vsf::Ascii::name("depth")).flatten().len() - VsfType::u(depth as usize, false).flatten().len()
+}
+
+/// A pack of `entries`, which the caller has measured against [`pack_room`]; the block is blank after the last.
+fn encode_pack(depth: u8, entries: &[([u8; 32], Vec<u8>)]) -> Block {
+    let (mut buf, mut cursor) = begin_block(SCHEMA_PACK);
+    put_field(&mut buf, &mut cursor, "depth", VsfType::u(depth as usize, false));
+    for (key, value) in entries {
+        put_field(&mut buf, &mut cursor, "key", VsfType::hp(key.to_vec()));
+        put_field(&mut buf, &mut cursor, "v", VsfType::v(b'r', value.clone()));
+    }
+    seal_block(&mut buf, body_start());
+    buf
+}
+
+/// The entry of a pack under `key`, if it holds one.
+fn pack_value(entries: &[([u8; 32], Vec<u8>)], key: &[u8; 32]) -> Option<Vec<u8>> {
+    entries.iter().find(|e| &e.0 == key).map(|e| e.1.clone())
 }
 
 fn encode_extent(key: &[u8; 32], size: u64, runs: &[(u64, u64)]) -> Result<Block> {
@@ -1914,6 +2286,9 @@ fn decode_doc(block: &Block) -> Result<TractDoc> {
 
     let mut key: Option<[u8; 32]> = None;
     let mut value: Option<Vec<u8>> = None;
+    // Every key and value field in the order met: a pack's entries.
+    let mut keys: Vec<[u8; 32]> = Vec::new();
+    let mut values: Vec<Vec<u8>> = Vec::new();
     let mut size: Option<u64> = None;
     let mut index: Option<u64> = None;
     let mut depth: Option<u64> = None;
@@ -1936,8 +2311,20 @@ fn decode_doc(block: &Block) -> Result<TractDoc> {
         };
         let v = parse(block, &mut ptr).map_err(|e| Error::Corrupt(format!("{e:?}")))?;
         match (name.as_str(), v) {
-            ("key", VsfType::hp(h)) => key = Some(h.try_into().map_err(|_| Error::Corrupt("key len".into()))?),
-            ("v", VsfType::v(_, bytes)) => value = Some(bytes),
+            ("key", VsfType::hp(h)) => {
+                let k: [u8; 32] = h.try_into().map_err(|_| Error::Corrupt("key len".into()))?;
+                if schema.as_str() == SCHEMA_PACK {
+                    keys.push(k);
+                }
+                key = Some(k);
+            }
+            ("v", VsfType::v(_, bytes)) => {
+                if schema.as_str() == SCHEMA_PACK {
+                    values.push(bytes);
+                } else {
+                    value = Some(bytes);
+                }
+            }
             ("size", ref u) if as_u64(u).is_some() => size = as_u64(u),
             ("i", ref u) if as_u64(u).is_some() => index = as_u64(u),
             ("depth", ref u) if as_u64(u).is_some() => depth = as_u64(u),
@@ -1962,6 +2349,30 @@ fn decode_doc(block: &Block) -> Result<TractDoc> {
             key: key.ok_or_else(|| Error::Corrupt("lone: missing key".into()))?,
             value: value.ok_or_else(|| Error::Corrupt("lone: missing value".into()))?,
         }),
+        SCHEMA_PACK => {
+            let depth = depth.ok_or_else(|| Error::Corrupt("pack: missing depth".into()))?;
+            // WHY/PROOF: `depth` is a field of the block; the walks take `chunk` at `depth - 1` of each entry's key, which underflows at 0 (a pack is always under a node) and indexes past the 32-byte key from MAX_DEPTH + 1.
+            if depth == 0 || depth > MAX_DEPTH as u64 {
+                return Err(Error::Corrupt(format!("pack: depth {depth} is not under a node of the key's {MAX_DEPTH} levels")));
+            }
+            if keys.len() != values.len() || keys.is_empty() {
+                return Err(Error::Corrupt("pack: its keys and values do not pair".into()));
+            }
+            let depth = depth as u8;
+            // Every entry is a leaf of the one node above: the same path down to it, and a slot of its own there.
+            let mut slots = 0u32;
+            for k in &keys {
+                if (0..depth - 1).any(|d| chunk(k, d) != chunk(&keys[0], d)) {
+                    return Err(Error::Corrupt("pack: an entry from under another node".into()));
+                }
+                let bit = 1u32 << chunk(k, depth - 1);
+                if slots & bit != 0 {
+                    return Err(Error::Corrupt("pack: two entries in one slot".into()));
+                }
+                slots |= bit;
+            }
+            Ok(TractDoc::Pack { depth, entries: keys.into_iter().zip(values).collect() })
+        }
         SCHEMA_EXTENT => {
             if run_starts.len() != run_counts.len() {
                 return Err(Error::Corrupt("extent: run start/count mismatch".into()));
@@ -2303,5 +2714,64 @@ mod tests {
         assert!(matches!(tract.read_run(&mut m, u64::MAX - 1, &mut out), Err(Error::Bounds(_))));
         assert!(matches!(tract.read_run(&mut m, TRACT - 1, &mut out), Err(Error::Bounds(_))), "a run reaching past the tract");
         tract.read_run(&mut m, TRACT - 2, &mut out).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod pack_tests {
+    use super::*;
+
+    /// Entry `n` of a test sequence, and a value for it.
+    fn entry(n: u64) -> ([u8; 32], Vec<u8>) {
+        (ordered_key(&[7u8; 32], n), alloc::vec![n as u8; 100 + n as usize])
+    }
+
+    #[test]
+    fn a_pack_round_trips_and_is_blank_after_its_last_entry() {
+        let entries: Vec<_> = (0..8).map(entry).collect();
+        // Entries 0 to 31 are leaves of the node at depth 2 (a family chunk, the digit count, then the one digit), so their pack lies at depth 3.
+        let block = encode_pack(3, &entries);
+        let used = body_start() + (BLOCK - body_start() - pack_room(3)) + entries.iter().map(|e| pack_entry_len(&e.0, &e.1)).sum::<usize>();
+        assert!(block[used..].iter().all(|&b| b == 0), "nothing after the last entry");
+        assert_ne!(block[used - 1], 0, "the measure ends where the entries do");
+        let Ok(TractDoc::Pack { depth, entries: back }) = decode_doc(&block) else { panic!("not a pack") };
+        assert_eq!((depth, back), (3, entries.clone()));
+        for (k, v) in &entries {
+            assert_eq!(pack_value(&entries, k).as_ref(), Some(v));
+            assert_eq!(&pack_entry_at(&entries, 3, 0, k, 3).unwrap().0, k);
+        }
+    }
+
+    #[test]
+    fn a_pack_is_held_to_one_node() {
+        let entries: Vec<_> = (0..4).map(entry).collect();
+        // A depth it does not lie at.
+        assert!(matches!(pack_entry_at(&entries, 3, 0, &entries[0].0, 4), Err(Error::Corrupt(_))));
+        // A slot it holds no key of.
+        assert!(matches!(pack_entry_at(&entries, 3, 0, &entry(9).0, 3), Err(Error::Corrupt(_))));
+        // A pointer from another node: the same slot number under another path (entry 32 + 1 is slot 1 of the next node down the two-digit branch, at depth 4; entry 1 of another family is slot 1 under another root slot).
+        assert!(matches!(pack_entry_at(&entries, 3, 0, &ordered_key(&[0xF7u8; 32], 1), 3), Err(Error::Corrupt(_))));
+        // Entries from under two nodes in one block, two entries in one slot, a pack at the root, and keys without their values: none decodes.
+        let other = (ordered_key(&[0xF7u8; 32], 2), alloc::vec![1u8; 10]);
+        assert!(matches!(decode_doc(&encode_pack(3, &[entry(0), other])), Err(Error::Corrupt(_))));
+        assert!(matches!(decode_doc(&encode_pack(3, &[entry(0), (entry(0).0, alloc::vec![2u8; 9])])), Err(Error::Corrupt(_))));
+        assert!(matches!(decode_doc(&encode_pack(0, &[entry(0)])), Err(Error::Corrupt(_))));
+        assert!(matches!(decode_doc(&encode_pack(MAX_DEPTH + 1, &[entry(0)])), Err(Error::Corrupt(_))));
+        assert!(matches!(decode_doc(&encode_pack(3, &[])), Err(Error::Corrupt(_))));
+    }
+
+    #[test]
+    fn a_walk_arrives_at_a_pack_again_and_at_nothing_else_twice() {
+        let mut visited = Visited::new(64);
+        let pack = TractDoc::Pack { depth: 3, entries: alloc::vec![entry(0)] };
+        let lone = TractDoc::Lone { key: [1; 32], value: Vec::new() };
+        assert!(visited.arrive(5, Some(&pack)).unwrap(), "the first arrival");
+        assert!(!visited.arrive(5, Some(&pack)).unwrap(), "a later one");
+        assert!(visited.arrive(6, Some(&lone)).unwrap());
+        assert!(matches!(visited.arrive(6, Some(&lone)), Err(Error::Corrupt(_))), "a lone value has one pointer");
+        assert!(matches!(visited.arrive(6, Some(&pack)), Err(Error::Corrupt(_))), "a pack where something else was reached");
+        assert!(matches!(visited.arrive(5, Some(&lone)), Err(Error::Corrupt(_))), "something else where a pack was reached");
+        visited.unreach(5);
+        assert!(visited.arrive(5, Some(&pack)).unwrap(), "taken back, the next arrival is the first again");
     }
 }

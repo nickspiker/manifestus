@@ -20,6 +20,7 @@ use vsf::types::VsfType;
 /// The tract-block schemas — mirrors `hamt.rs`'s private consts so the decoder stands alone. A drift between these and the engine's is a finding, not a maintenance burden. (Spine blocks are decoded via `SpineEntry::decode`/`classify`, the canonical classifier, so no spine schema const is needed here.)
 const SCHEMA_NODE: &str = "manifestus.hamt";
 const SCHEMA_LONE: &str = "manifestus.lone";
+const SCHEMA_PACK: &str = "manifestus.pack";
 const SCHEMA_DIRECT: &str = "manifestus.direct";
 const SCHEMA_EXTENT: &str = "manifestus.extent";
 const SCHEMA_FURROW: &str = "manifestus.furrow";
@@ -84,6 +85,8 @@ pub enum TractBlock {
     },
     /// Inline value leaf.
     Lone { key: [u8; 32], value_len: usize },
+    /// Several small values in one block, the reap's: the depth it says it lies at, and each entry's key and length. Named from each slot of the one node above whose key it holds; an entry no slot names is a value since written over or deleted.
+    Pack { depth: u8, entries: Vec<([u8; 32], usize)> },
     /// Sharded value leaf: owner key, total size, furrow lbas.
     Direct {
         key: [u8; 32],
@@ -207,6 +210,8 @@ pub fn inspect<D: BlockDev>(dev: &mut D, opts: InspectOptions) -> Result<Inspect
     let mut tree = Vec::new();
     let (mut n_nodes, mut n_leaves, mut n_furrows) = (0usize, 0usize, 0usize);
     let mut reachable: BTreeSet<u64> = BTreeSet::new();
+    // The reached blocks that are packs: the one kind a walk arrives at more than once (once for each slot of its node that names it).
+    let mut packs: BTreeSet<u64> = BTreeSet::new();
     if opts.show_tree {
         if let Some((_, h)) = head.as_ref() {
             if h.hamt_hash != [0u8; 32] {
@@ -220,6 +225,7 @@ pub fn inspect<D: BlockDev>(dev: &mut D, opts: InspectOptions) -> Result<Inspect
                     [0u8; 32],
                     &mut tree,
                     &mut reachable,
+                    &mut packs,
                     &mut n_nodes,
                     &mut n_leaves,
                     &mut n_furrows,
@@ -351,6 +357,9 @@ pub fn decode_tract(block: &Block) -> core::result::Result<([u8; 32], TractBlock
 
     let mut key: Option<[u8; 32]> = None;
     let mut value_len: Option<usize> = None;
+    // Every key and value length in the order met: a pack's entries.
+    let mut keys: Vec<[u8; 32]> = Vec::new();
+    let mut value_lens: Vec<usize> = Vec::new();
     let mut size: Option<u64> = None;
     let mut index: Option<u64> = None;
     let mut depth: Option<u64> = None;
@@ -370,8 +379,14 @@ pub fn decode_tract(block: &Block) -> core::result::Result<([u8; 32], TractBlock
         };
         let v = parse(block, &mut ptr).map_err(|e| format!("value: {e:?}"))?;
         match (name.as_str(), v) {
-            ("key", VsfType::hp(h)) => key = h.try_into().ok(),
-            ("v", VsfType::v(_, bytes)) => value_len = Some(bytes.len()),
+            ("key", VsfType::hp(h)) => {
+                key = h.try_into().ok();
+                keys.extend(key);
+            }
+            ("v", VsfType::v(_, bytes)) => {
+                value_len = Some(bytes.len());
+                value_lens.push(bytes.len());
+            }
             ("size", ref u) => size = as_u64(u).or(size),
             ("i", ref u) => index = as_u64(u).or(index),
             ("depth", ref u) => depth = as_u64(u).or(depth),
@@ -418,6 +433,16 @@ pub fn decode_tract(block: &Block) -> core::result::Result<([u8; 32], TractBlock
                 return Err("raw: a tract extent is one run".to_string());
             }
             TractBlock::Raw { key: key.ok_or("raw: missing key")?, run: (run_starts[0], run_counts[0]), size: size.ok_or("raw: missing size")?, sealed, gone }
+        }
+        SCHEMA_PACK => {
+            let depth = depth.ok_or("pack: missing depth")?;
+            if depth == 0 || depth > 52 {
+                return Err(format!("pack: depth {depth} is not under a node"));
+            }
+            if keys.is_empty() || keys.len() != value_lens.len() {
+                return Err("pack: its keys and values do not pair".to_string());
+            }
+            TractBlock::Pack { depth: depth as u8, entries: keys.into_iter().zip(value_lens).collect() }
         }
         SCHEMA_DIRECT => TractBlock::Direct {
             key: key.ok_or("direct: missing key")?,
@@ -493,6 +518,7 @@ fn walk_tree<D: BlockDev>(
     path_route: [u8; 32],
     out: &mut Vec<TreeNode>,
     reachable: &mut BTreeSet<u64>,
+    packs: &mut BTreeSet<u64>,
     n_nodes: &mut usize,
     n_leaves: &mut usize,
     n_furrows: &mut usize,
@@ -527,6 +553,17 @@ fn walk_tree<D: BlockDev>(
         return Ok(());
     }
     // CYCLE GUARD (field 2026-09-03: the Leviathan pre-repair vault wedged the inspector for MINUTES with zero output). A healthy COW HAMT is a tree — every block has exactly one parent — so a revisit is corruption by definition (a dangling pointer led into a reused block whose children point back into walked territory). Without this, the walk re-explores the cyclic subgraph 32-way at every depth: capped at 52 deep but exponential in breadth, i.e. forever. Report and prune; an inspector that hangs on a broken vault is useless exactly when it is needed.
+    // A pack reached before: this is another slot of its node naming it, held to the same checks as the first (the block reads and decodes as it did then).
+    if packs.contains(&lba) {
+        if let Ok((seal, doc)) = decode_tract(&buf) {
+            if let TractBlock::Pack { depth: d, entries } = &doc {
+                *n_leaves += 1;
+                let self_addr_ok = pack_addr_ok(*d, entries, depth, &path_route);
+                out.push(TreeNode { indent, lba, doc, seal_ok: seal == expected_hash, self_addr_ok, note: None });
+                return Ok(());
+            }
+        }
+    }
     if !reachable.insert(lba) {
         out.push(TreeNode {
             indent,
@@ -575,7 +612,7 @@ fn walk_tree<D: BlockDev>(
                         let _ = route_copy;
                         walk_tree(
                             dev, tract_base, child_lba, h, indent + 1, depth + 1, key_with_chunk(path_route, depth, slot),
-                            out, reachable, n_nodes, n_leaves, n_furrows,
+                            out, reachable, packs, n_nodes, n_leaves, n_furrows,
                         )?;
                     }
                 }
@@ -621,6 +658,13 @@ fn walk_tree<D: BlockDev>(
                         walk_furrow(dev, tract_base, *flba, &key_copy, i as u64, indent + 1, out, reachable, n_furrows)?;
                     }
                 }
+                TractBlock::Pack { depth: d, entries } => {
+                    // One leaf for each slot that names it; the block is reachable once.
+                    *n_leaves += 1;
+                    packs.insert(lba);
+                    let self_addr_ok = pack_addr_ok(*d, entries, depth, &path_route);
+                    out.push(TreeNode { indent, lba, doc, seal_ok, self_addr_ok, note });
+                }
                 TractBlock::Stale => unreachable!("Stale is synthesized above, never decoded"),
                 TractBlock::Furrow { .. } => {
                     // A furrow in index position is malformed; record it.
@@ -640,6 +684,25 @@ fn walk_tree<D: BlockDev>(
 }
 
 /// Produce a key equal to `base` but with the 5-bit chunk at `depth` set to `slot` — used to thread the routing path down to leaves for the self-address check.
+/// A pack's self-address for the pointer that led to it: it lies at the depth it says, every entry is a leaf of the one node above (the same path down to it, a slot of its own there), and it holds a key of the slot the pointer is in.
+fn pack_addr_ok(pack_depth: u8, entries: &[([u8; 32], usize)], depth: u8, path_route: &[u8; 32]) -> bool {
+    if pack_depth != depth || depth == 0 {
+        return false;
+    }
+    let mut slots = 0u32;
+    for (k, _) in entries {
+        if (0..depth - 1).any(|d| chunk(k, d) != chunk(path_route, d)) {
+            return false;
+        }
+        let bit = 1u32 << chunk(k, depth - 1);
+        if slots & bit != 0 {
+            return false;
+        }
+        slots |= bit;
+    }
+    slots & (1u32 << chunk(path_route, depth - 1)) != 0
+}
+
 fn key_with_chunk(mut base: [u8; 32], depth: u8, slot: u8) -> [u8; 32] {
     let bit = depth as usize * 5;
     let byte = bit / 8;
@@ -956,6 +1019,9 @@ impl InspectReport {
                     }
                     TractBlock::Lone { key, value_len } => {
                         format!("lone  key {}  ({} bytes, sealed)", hex8(key), value_len)
+                    }
+                    TractBlock::Pack { depth, entries } => {
+                        format!("pack  depth {depth}  {} entries, {} bytes", entries.len(), entries.iter().map(|e| e.1).sum::<usize>())
                     }
                     TractBlock::Direct { key, size, furrows } => {
                         format!("direct key {}  size {} ({}), {} furrow(s)", hex8(key), size, humanize(*size as usize), furrows.len())

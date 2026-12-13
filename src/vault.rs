@@ -351,6 +351,8 @@ pub struct Vault<A: BlockDev, B: BlockDev> {
     /// A reaped window awaiting its retiring commit: the cursor value the reap reached, held back from `tract.reap` until that commit's flush has landed.
     /// The window's originals are what the COMMITTED head still references, so counting them as clean before the retiring entry exists let the flush plow straight into them whenever the fence was waived (rescue) — the lap guard caught it, which is the confession Emma's phone logged as "LIVE-LAP AVERTED at lba 19" inside a 3.3 s commit, and the TractFull it raised sent the put into a full grow barrier (fuzz repro 2026-10-21).
     pending_reap: Option<u64>,
+    /// Whether the reap packs neighbouring lone values into shared blocks ([`Self::set_packing`]).
+    packing: bool,
     /// A paying reap (`reap_paying_window`) left less clean space than it found: no more of them until a removal lands (`apply_items`), so a live-dense vault never reaps its deletes' room away window by window (Photon's review of 06bafbc).
     paying_stalled: bool,
     /// A lazy open's walk, still to finish ([`Vault::open_lazy`]); None once settled. Every write finishes it first.
@@ -473,6 +475,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             migration: Migration::Fixed,
             policy,
             pending_reap: None,
+            packing: false,
             paying_stalled: false,
             pending_kernels: None,
             furrows_always: false,
@@ -613,6 +616,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             migration: Migration::Resident,
             policy,
             pending_reap: None,
+            packing: false,
             paying_stalled: false,
             pending_kernels: None,
             furrows_always: false,
@@ -760,6 +764,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             migration,
             policy,
             pending_reap: None,
+            packing: false,
             paying_stalled: false,
             pending_kernels: None,
             furrows_always: false,
@@ -1880,6 +1885,13 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     }
 
     /// Clean one window at the reap and commit the retiring generation. Returns false when no progress is possible right now (nothing occupied, or not even a one-block window can stage its survivors — the caller's ladder commits/grows and comes back).
+    /// Whether the reap writes lone values that are leaves of one index node into shared blocks (`manifestus.pack`), as many whole entries as fit: off when a vault is opened, and the embedder's to turn on at each open.
+    /// A writer whose values should pack names them with [`crate::ordered_key`], which makes consecutive entries such neighbours; hashed keys are neighbours only by chance (in a small vault, where every leaf hangs off the root).
+    /// Turned on, the vault comes to hold blocks an engine from before the packs refuses ("unknown tract schema"), so it is on only where every engine that will open the vault knows them. Turned off again, the packs that exist stay packs and no lone value joins one.
+    pub fn set_packing(&mut self, on: bool) {
+        self.packing = on;
+    }
+
     pub fn reap_one_window(&mut self, now: i64) -> Result<bool> {
         // A lazy open's walk first: a write needs the live set (see open_lazy).
         self.settle()?;
@@ -1929,7 +1941,8 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     fn reap_staged(&mut self, w: u64) -> Result<()> {
         let start = self.tract.reap;
         {
-            let Self { ring, tract, hamt, live, .. } = self;
+            let Self { ring, tract, hamt, live, packing, .. } = self;
+            hamt.packing = *packing;
             hamt.reap_window(ring.mirror(), tract, live, w)?;
         }
         self.pending_reap = Some(self.tract.reap);
