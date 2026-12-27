@@ -82,6 +82,9 @@ pub struct Tract {
     /// None wraps the tract's end and no two overlap (the vault reserves them so). Empty on a host-profile vault with no extents, where everything below reduces to what it was.
     /// A held block is in no live set, so the reap's classification passes over it as it passes over garbage; the plow steps over it where an append meets it ([`Self::append_with`]).
     pub held: Vec<(u64, u64)>,
+    /// Whether appends are placed at the back of the clean stretch, not at the plow (ferros docs/ONE-VAULT.md "Clips in the tract: the two-ended write"; the owner, 2026-12-27).
+    /// Set while a clip is open: the clip grows forward from the plow as a held run, and every other append lands just below the stretch's top ([`Self::append_back`]), so the two meet only when the tract is full.
+    pub back: bool,
 }
 
 impl Tract {
@@ -172,6 +175,9 @@ impl Tract {
         n: u64,
         mut make: impl FnMut(u64) -> Block,
     ) -> Result<Vec<u64>> {
+        if self.back {
+            return self.append_back(mirror, live, n, make);
+        }
         if n > self.clean_blocks() {
             return Err(Error::TractFull);
         }
@@ -215,6 +221,68 @@ impl Tract {
             mirror.stage_one(self.base + pos, &b);
         }
         self.plow += span;
+        Ok(placed)
+    }
+
+    /// The top of the stretch an append may take, as a monotone cursor: the reap's edge, or the fence limit where that is lower (the blocks between them are clean, and the last K generations still name them).
+    pub fn top(&self) -> u64 {
+        let edge = self.reap + self.len;
+        // WHY the min: an append must stay under two limits at once, the clean space's end and the fence, and the lower one binds.
+        // PROOF: taking the reap's edge alone would place a back append on blocks a rollback target still names, and a rollback to it would read the newer value's bytes as its own.
+        self.fence_limit.map_or(edge, |l| l.min(edge))
+    }
+
+    /// [`Self::append_with`] while [`Self::back`] is set: the `n` blocks go just below [`Self::top`], in rising order, and the reap's cursor steps back to them.
+    /// The reap stepping back is what keeps the engine's one rule whole: the clean stretch is still exactly `[plow, reap + len)`, only shorter from the top, so the lap guard, the cursors' order and a later open's derived reap (`derive_reap`: the nearest live block ahead of the plow) need nothing new.
+    /// The blocks between the old top and the old reap's edge (clean, fenced) are then behind the reap as dead blocks, which it passes over when it runs again.
+    /// Held runs in the way (a spine residence reserved in the clean space) are stepped over, downward. The plow does not move.
+    /// Refused with nothing staged: `TractFull` where the blocks do not fit between the plow and the top, `Fenced` where the fence has left no stretch there.
+    fn append_back<A: BlockDev, B: BlockDev>(&mut self, mirror: &mut Mirror<A, B>, live: &dyn Liveness, n: u64, mut make: impl FnMut(u64) -> Block) -> Result<Vec<u64>> {
+        let top = self.top();
+        // WHY: the stretch below the top is `top - plow` blocks, and a fence limit can lie behind the plow (see `fence_room`). PROOF: a plain subtraction would wrap there and the walk below would place blocks over live content behind the plow.
+        if top <= self.plow {
+            return Err(if self.fence_limit.is_some_and(|l| l <= self.plow) { Error::Fenced(self.plow) } else { Error::TractFull });
+        }
+        // WHY: the new reap is the lowest block taken, less a tract's length, and that block is at or above the plow. PROOF: with the plow on its first lap (below one length) the difference would go below zero and wrap; the vault lifts both cursors a lap before it sets `back` (`Vault::extent_open`), and an engine that did not is refused here.
+        if self.plow < self.len {
+            return Err(Error::Corrupt("a back append before the cursors were lifted a lap".into()));
+        }
+        // Walk down from the top, taking the blocks that are not held, until `n` are taken or the plow is met.
+        let mut placed: Vec<u64> = Vec::with_capacity(n as usize);
+        let mut cur = top;
+        while (placed.len() as u64) < n {
+            if cur == self.plow {
+                return Err(Error::TractFull);
+            }
+            let pos = (cur - 1) % self.len;
+            // A held run is stepped over whole (an extent can be millions of blocks), never past the plow: the open clip's own run starts at the plow, and meeting it is the tract being full.
+            if let Some(&(s, _)) = self.held.iter().find(|&&(s, hn)| pos >= s && pos - s < hn) {
+                let step = pos - s + 1;
+                // WHY: the run's first block can lie below the plow's position only for a run the plow is inside, which the vault never makes; the comparison keeps the cursor from passing the plow either way. PROOF: without it `cur` could go below the plow and the next pass would take live blocks behind it.
+                if step > cur - self.plow {
+                    return Err(Error::TractFull);
+                }
+                cur -= step;
+                continue;
+            }
+            if live.is_referenced(pos) {
+                mirror.emit(crate::events::StorageEvent::LiveLapAverted { lba: pos });
+                return Err(Error::TractFull);
+            }
+            placed.push(pos);
+            cur -= 1;
+        }
+        placed.reverse();
+        mirror.reserve_staged(n as usize);
+        for (i, &pos) in placed.iter().enumerate() {
+            let b = make(i as u64);
+            mirror.stage_one(self.base + pos, &b);
+        }
+        self.reap = cur - self.len;
+        // The fence follows the back down at once: the generations to come record the lowered reap, and until one lands the limit kept here must not stay above the blocks just taken.
+        if let Some(l) = self.fence_limit.as_mut() {
+            *l = cur.min(*l);
+        }
         Ok(placed)
     }
 

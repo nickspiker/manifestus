@@ -465,6 +465,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             fence_limit: None,
             reserve_waived: false,
             held: Vec::new(),
+            back: false,
         };
         Ok(Self {
             ring,
@@ -572,6 +573,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             fence_limit: None,
             reserve_waived: false,
             held: alloc::vec![(0, n)],
+            back: false,
         };
         let bounded = mirror.max_blocks() != u64::MAX;
         let next = reserve_run(&tract, n, block_pages, residence_floor(&tract, bounded));
@@ -736,6 +738,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             fence_limit: None,
             reserve_waived: false,
             held: Vec::new(),
+            back: false,
         };
         // Migrating profile: the spine's residences are runs of this tract, held before anything is appended.
         if let Some(root) = &root {
@@ -2467,6 +2470,7 @@ fn replicate_into<S: BlockDev, D: BlockDev>(
             fence_limit: None,
             reserve_waived: false,
             held: Vec::new(),
+            back: false,
         };
         let mut hamt = Hamt::from_root(head.hamt_hash, head.hamt_lba);
         // The tree walk: the index's own blocks read, the values' furrows and extent runs by position, unread — the compare below reads every one of them on both sides anyway (2026-10-25: walk_live read every data block of the winner a block at a time first, and a diverged desktop vault took 42 s to open).
@@ -2588,7 +2592,7 @@ mod tests {
     const N: u64 = 1 << 4;
 
     fn tract(plow: u64, reap: u64) -> Tract {
-        Tract { base: 0, len: LEN, plow, reap, fence_limit: None, reserve_waived: false, held: Vec::new() }
+        Tract { base: 0, len: LEN, plow, reap, fence_limit: None, reserve_waived: false, held: Vec::new(), back: false }
     }
 
     /// A residence is reserved at the first erase block edge at or after the plow.

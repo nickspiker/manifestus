@@ -29,7 +29,7 @@ fn mk(dir: &TempDir, name: &str, blocks: u64) -> Mirror<FileDev, FileDev> {
 }
 
 fn tract(len: u64) -> Tract {
-    Tract { base: 0, len, plow: 0, reap: 0, fence_limit: None, reserve_waived: false, held: Vec::new() }
+    Tract { base: 0, len, plow: 0, reap: 0, fence_limit: None, reserve_waived: false, held: Vec::new(), back: false }
 }
 
 #[test]
@@ -195,4 +195,107 @@ fn the_fence_counts_the_held_blocks_an_append_steps_over() {
     assert_eq!(t.plow, 0, "a refused append moved nothing");
     assert_eq!(t.append(&mut m, &NoLive, &[seal(0), seal(1), seal(2)]).unwrap(), vec![0, 1, 6]);
     assert_eq!(t.plow, 7);
+}
+
+/// A tract a lap in, a clip's turn: the plow at position 8, the clean stretch positions 8 to the end, appends at the back.
+fn back_tract() -> Tract {
+    Tract { plow: 40, reap: 32, back: true, ..tract(32) }
+}
+
+/// A back append lands just below the top in rising order, the reap steps back to it, and the plow stays.
+#[test]
+fn back_appends_fill_down_from_the_top() {
+    let dir = TempDir::new().unwrap();
+    let mut m = mk(&dir, "back", 32);
+    let mut t = back_tract();
+    assert_eq!(t.clean_blocks(), 24);
+    assert_eq!(t.append(&mut m, &NoLive, &[seal(1), seal(2), seal(3)]).unwrap(), vec![29, 30, 31]);
+    assert_eq!((t.plow, t.reap), (40, 29));
+    assert_eq!(t.clean_blocks(), 21);
+    assert_eq!(t.append(&mut m, &NoLive, &[seal(4), seal(5)]).unwrap(), vec![27, 28]);
+    assert_eq!((t.plow, t.reap), (40, 27));
+    m.drain().unwrap();
+    let mut buf = ZERO_BLOCK;
+    t.read(&mut m, 30, &mut buf).unwrap();
+    assert_eq!(buf, seal(2));
+    t.read(&mut m, 27, &mut buf).unwrap();
+    assert_eq!(buf, seal(4));
+    // With the clip sealed the front takes what is left, and no more.
+    t.back = false;
+    assert_eq!(t.clean_blocks(), 19);
+    let rest: Vec<Block> = (0..19).map(seal).collect();
+    assert_eq!(t.append(&mut m, &NoLive, &rest).unwrap(), (8..27).collect::<Vec<u64>>());
+    assert!(matches!(t.append(&mut m, &NoLive, &[seal(9)]), Err(manifestus::Error::TractFull)));
+}
+
+/// A held run below the top is stepped over, downward.
+#[test]
+fn back_appends_step_over_a_held_run() {
+    let dir = TempDir::new().unwrap();
+    let mut m = mk(&dir, "backheld", 32);
+    let mut t = back_tract();
+    t.held = vec![(28, 2)];
+    assert_eq!(t.append(&mut m, &NoLive, &[seal(1), seal(2), seal(3)]).unwrap(), vec![27, 30, 31]);
+    assert_eq!(t.reap, 27);
+    assert_eq!(t.clean_blocks(), 19);
+}
+
+/// The two ends meet only when the tract is full: the clip's claim is a held run from the plow, and a back append that would enter it is refused with nothing changed.
+#[test]
+fn back_appends_meet_the_clip() {
+    let dir = TempDir::new().unwrap();
+    let mut m = mk(&dir, "meet", 32);
+    let mut t = back_tract();
+    t.held = vec![(8, 10)];
+    assert_eq!(t.clean_blocks(), 14);
+    let all: Vec<Block> = (0..14).map(seal).collect();
+    assert_eq!(t.append(&mut m, &NoLive, &all).unwrap(), (18..32).collect::<Vec<u64>>());
+    let before = (t.plow, t.reap, t.fence_limit);
+    assert!(matches!(t.append(&mut m, &NoLive, &[seal(99)]), Err(manifestus::Error::TractFull)));
+    assert_eq!((t.plow, t.reap, t.fence_limit), before);
+    // One too many in a single append is refused whole as well.
+    let mut u = back_tract();
+    u.held = vec![(8, 10)];
+    let over: Vec<Block> = (0..15).map(seal).collect();
+    assert!(matches!(u.append(&mut m, &NoLive, &over), Err(manifestus::Error::TractFull)));
+    assert_eq!((u.plow, u.reap), (40, 32));
+}
+
+/// The back starts at the fence limit, not at the reap's edge, and the limit follows it down.
+#[test]
+fn back_appends_start_under_the_fence() {
+    let dir = TempDir::new().unwrap();
+    let mut m = mk(&dir, "backfence", 32);
+    let mut t = back_tract();
+    t.fence_limit = Some(56);
+    assert_eq!(t.append(&mut m, &NoLive, &[seal(1), seal(2), seal(3)]).unwrap(), vec![21, 22, 23]);
+    assert_eq!(t.reap, 21);
+    assert_eq!(t.fence_limit, Some(53));
+    // A limit at or behind the plow leaves no stretch.
+    let mut u = back_tract();
+    u.fence_limit = Some(40);
+    assert!(matches!(u.append(&mut m, &NoLive, &[seal(1)]), Err(manifestus::Error::Fenced(40))));
+    assert_eq!(u.reap, 32);
+}
+
+/// A back append on the first lap, where the reap cannot step back, is refused, and so is one onto a block still referenced.
+#[test]
+fn back_appends_refuse_what_they_cannot_place() {
+    let dir = TempDir::new().unwrap();
+    let mut m = mk(&dir, "backrefuse", 32);
+    let mut t = Tract { plow: 8, reap: 0, back: true, ..tract(32) };
+    assert!(matches!(t.append(&mut m, &NoLive, &[seal(1)]), Err(manifestus::Error::Corrupt(_))));
+    assert_eq!((t.plow, t.reap), (8, 0));
+    struct At(u64);
+    impl manifestus::Liveness for At {
+        fn is_live(&self, _: u64, _: &[u8; 32]) -> bool {
+            false
+        }
+        fn is_referenced(&self, lba: u64) -> bool {
+            lba == self.0
+        }
+    }
+    let mut u = back_tract();
+    assert!(matches!(u.append(&mut m, &At(30), &[seal(1), seal(2), seal(3)]), Err(manifestus::Error::TractFull)));
+    assert_eq!((u.plow, u.reap), (40, 32));
 }
