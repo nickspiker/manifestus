@@ -17,6 +17,7 @@ pub mod hamt;
 pub mod host;
 pub mod inspect;
 pub mod mirror;
+pub mod parity;
 pub mod ring;
 pub mod tract;
 pub mod vault;
