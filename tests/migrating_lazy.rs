@@ -144,7 +144,8 @@ fn reads_at_once_and_settles_to_the_eager_state() {
         steps(&mut v, k as u32 % 3);
         assert!(!v.settled());
         write(&mut v);
-        assert!(v.settled(), "write {k} settled the walk first");
+        // A put goes before the walk (tests/early.rs); every other write has finished it. Either way the walk's end is the state checked below.
+        v.settle().unwrap();
         assert_eq!(v.live_map_divergence().unwrap(), (vec![], vec![]), "after write {k}");
         drop(v);
         let mut v = eager(&wa.rebooted(), &wb.rebooted()).unwrap();
@@ -196,7 +197,8 @@ fn writes_interleaved_with_the_walks_steps_over_reaps_and_moves() {
                 v.put(&key(i), &value, t).unwrap();
                 model[i as usize] = Some(value);
             }
-            assert!(v.settled());
+            // A put may have gone before the walk (tests/early.rs): finished here, so the move and the reap below are read off a settled vault as before.
+            v.settle().unwrap();
             moves += matches!(v.migration(), Migration::Moved { .. }) as u32;
             assert!(v.settle_step().unwrap(), "a settled vault's step is a no-op");
         }

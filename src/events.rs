@@ -25,6 +25,8 @@ pub enum StorageEvent {
     SpineMoved { from: u64, to: u64 },
     /// The spine's move came due with no residence reserved and no clean run in the tract for one: put off, the spine staying where it is. Emitted once per stretch of commits that put it off. (the head's generation)
     MigrationPutOff { generation: u64 },
+    /// An open that let writes go before its walk (`Vault::puts_early`) found, the walk done, a live block inside the clean space the head's entry recorded: the recorded reap was past what the index allows. Nothing had been appended there (an append onto a live block is an error, never an event), and the reap the walk derived is the one in use from here. (the entry's reap, the derived one)
+    EarlyReapShort { recorded: u64, derived: u64 },
 }
 
 /// The injected sink. Implementations must be cheap and non-blocking from the engine's point of view — buffering and durability are the embedder's problem, not the engine's.

@@ -49,6 +49,10 @@ pub struct SpineEntry {
     pub eagle_time: i64,
     /// Where the kernels lie ([`Kernels`]): nothing on a vault that stores none, and then the entry's bytes are what they were before the field existed.
     pub kernels: Kernels,
+    /// The runs of the tract held for extents as this generation has them, as (tract position, blocks): what the plow must step over, so an open can append before its walk of the index has found the extents' leaves (`Vault::puts_early`).
+    /// It may name more than the generation's own index does (a run whose leaf this commit removes, the blocks a seal gives back): a run held too long costs room and nothing else.
+    /// None where the entry does not say: one written before the field existed, or one whose block had no room left for the list. An open that finds None walks the index before its first write, as every open did.
+    pub held: Option<Vec<(u64, u64)>>,
 }
 
 /// Where one kernel lies, as a spine entry carries it: enough to read the kernel and check it with no index walk.
@@ -234,11 +238,18 @@ impl SpineEntry {
             }
             None => pairs,
         };
-        // The kernels' place last, and nothing at all where there is none. The vault holds these fields to KERNEL_ROOM before it builds an entry, so the block has room for them.
+        // The kernels' place next, and nothing at all where there is none. The vault holds these fields to KERNEL_ROOM before it builds an entry, so the block has room for them.
         pairs.extend(self.kernels.pairs());
         for (name, value) in pairs {
             put(VsfType::d(vsf::Ascii::name(name)).flatten(), &mut cursor);
             put(value.flatten(), &mut cursor);
+        }
+        // The held runs last, whole or not at all: their count, then each run's start and its blocks.
+        if let Some(bytes) = self.held_bytes() {
+            // WHY the comparison: the list is as long as the vault has extents, and the block is one block. PROOF: a list written past the block's end would be a write outside `buf`; a list written in part would name some runs as held and leave the rest to be appended over. Left out whole, the entry says nothing of them and the open walks first.
+            if cursor + bytes.len() < BLOCK {
+                put(bytes, &mut cursor);
+            }
         }
         debug_assert!(cursor < BLOCK, "spine entry overflowed 4KB");
 
@@ -248,6 +259,22 @@ impl SpineEntry {
         debug_assert_eq!(hp.len(), hp_len);
         buf[4..4 + hp_len].copy_from_slice(&hp);
         buf
+    }
+
+    /// The held runs' fields as bytes: `xn` their count, then `xs` and `xc` for each. None where the entry does not say.
+    fn held_bytes(&self) -> Option<Vec<u8>> {
+        let runs = self.held.as_ref()?;
+        let mut out = Vec::new();
+        let mut field = |name: &str, v: u64| {
+            out.extend(VsfType::d(vsf::Ascii::name(name)).flatten());
+            out.extend(VsfType::u(v as usize, false).flatten());
+        };
+        field("xn", runs.len() as u64);
+        for &(s, c) in runs {
+            field("xs", s);
+            field("xc", c);
+        }
+        Some(out)
     }
 
     /// Decode + verify a block. Errors are CLASSIFICATION inputs, not diagnostics — callers map any failure to Corrupt.
@@ -289,6 +316,9 @@ impl SpineEntry {
         let mut active = PlaceFields::default();
         let mut before = PlaceFields::default();
         let mut proven = false;
+        let mut held_n = None;
+        let mut held_starts: Vec<u64> = Vec::new();
+        let mut held_counts: Vec<u64> = Vec::new();
 
         // Named pairs until zero padding ('d' = 0x64; padding = 0x00). Unknown names are parsed-and-skipped — kernel-profile fields ride thru.
         while block.get(ptr) == Some(&b'd') {
@@ -318,6 +348,9 @@ impl SpineEntry {
                 ("bs", v) if as_u64(&v).is_some() => before.starts.extend(as_u64(&v)),
                 ("bc", v) if as_u64(&v).is_some() => before.counts.extend(as_u64(&v)),
                 ("kproven", v) if as_u64(&v).is_some() => proven = as_u64(&v) == Some(1),
+                ("xn", v) if as_u64(&v).is_some() => held_n = as_u64(&v),
+                ("xs", v) if as_u64(&v).is_some() => held_starts.extend(as_u64(&v)),
+                ("xc", v) if as_u64(&v).is_some() => held_counts.extend(as_u64(&v)),
                 _ => {} // forward-compat: unknown field or unexpected type — skip
             }
         }
@@ -333,7 +366,18 @@ impl SpineEntry {
         if active.is_none() && (before.is_some() || proven) {
             return Err(Error::Corrupt("a kernel before, or a proof, of no active kernel".into()));
         }
+        // The held runs: all of them, sound, or the entry says nothing of them (None, and the open walks before its first write as every open did).
+        // WHY/PROOF: the fields are read off the block, whose seal is an unkeyed hash, and an open appends around exactly these runs before its walk. A count that does not match its runs is a list cut short, whose missing runs would be appended over; a run past the tract, or one whose end wraps, would be stepped over at positions that are not the tract's.
+        // None and not a refusal: the seed on a device reads these blocks with its own reader, which knows nothing of the field, and it must never start from an entry this decoder refuses (ferros crates/seedcore tests/boot.rs `the_seed_reads_no_entry_the_engine_refuses`); the entries taken are exactly those taken before the field existed.
+        let held = match held_n {
+            Some(n) if held_starts.len() as u64 == n && held_counts.len() as u64 == n => {
+                let sound = held_starts.iter().zip(&held_counts).all(|(&s, &c)| c != 0 && s.checked_add(c).is_some_and(|end| end <= tract_len));
+                sound.then(|| held_starts.into_iter().zip(held_counts).collect())
+            }
+            _ => None,
+        };
         let entry = Self {
+            held,
             kernels: Kernels { active, proven, before },
             gen: gen.ok_or_else(|| Error::Corrupt("missing gen".into()))?,
             prev_hash: prev.ok_or_else(|| Error::Corrupt("missing prev".into()))?,
@@ -1075,6 +1119,7 @@ mod tests {
             live: 0,
             eagle_time: 1,
             kernels: Kernels::default(),
+            held: None,
         }
     }
 

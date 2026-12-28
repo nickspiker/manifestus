@@ -126,6 +126,7 @@ plow     append head, as a monotone total of blocks since genesis
 reap     cleaning head, same monotone domain — the fence input
 live     live tract block count — feeds the reap trigger
 time     caller clock (eagle oscillations); the engine never interprets it
+xn       how many runs of the tract are held for extents, then xs and xc (start, blocks) for each
 ```
 
 About 160 bytes of the 4096 are used; the rest is zero padding, and the seal covers the padding — a tampered tail reads Corrupt.
@@ -232,7 +233,7 @@ A vault opens from whatever it finds: an existing spine resumes at its committed
 
 Beside the three operations:
 
-- `Vault::open_lazy` returns after the head search and serves reads at once; the walk that finds what is live is the caller's to step (`settle_step`), and every write finishes it first. `Vault::open_migrating_lazy` is the same for the migrating profile: the root ring, the head, an unfinished move and the held residences are dealt with before it returns, the walk after. A step the walk refuses (a torn block behind a committed pointer) leaves the walk as it was, so it refuses again however often it is asked and no write is taken.
+- `Vault::open_lazy` returns after the head search and serves reads at once; the walk that finds what is live is the caller's to step (`settle_step`), and every write but a put finishes it first. A put (a batch of puts too) goes before the walk where the head's entry says its reap and its held runs (`Vault::puts_early`): it appends into the clean space the entry records, under the fence, leaving half of that space, and commits; the walk reads the index as the open found it and ends with each early commit's delta applied. Until the walk ends the lap guard knows only the live blocks the walk has reached, so an entry whose recorded reap is wrong is found at the walk's end and not before the append, where the open refuses. `Vault::open_migrating_lazy` is the same for the migrating profile: the root ring, the head, an unfinished move and the held residences are dealt with before it returns, the walk after. A step the walk refuses (a torn block behind a committed pointer) leaves the walk to do, so it refuses again however often it is asked and no write is taken, an early put included from then on.
 - `put_batch` and `apply_batch` (puts and deletes together) land many keys in one commit.
 - `locate` gives a value's index walk apart from its furrows' checks, so a reader may check the furrows on other threads; `locate_many` and `read_tract_many` look up and read many pieces in batched reads.
 - `Vault::open_repairing` is the explicit salvage for an index with stale or dangling pointers: it prunes them, commits, and reports what was dropped. Never the default open.

@@ -48,7 +48,7 @@ fn runs_of(table: &[RawExtent]) -> Vec<(u64, u64)> {
 
 impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     /// The tract's held runs from what the vault knows: the spine's residences (migrating profile) and the extents' runs.
-    fn rehold(&mut self) -> Result<()> {
+    pub(super) fn rehold(&mut self) -> Result<()> {
         let mut held = match &self.root {
             Some(root) => held_of(root, self.ring.head().map_or(0, |h| h.gen), self.tract.base, self.tract.len)?,
             None => Vec::new(),
@@ -60,7 +60,11 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
 
     /// The held runs as the committed head has them: the residences and the committed extents' runs, a run a reserve was holding for a leaf that never landed let go (`Vault::restore_head`).
     pub(super) fn rehold_committed(&mut self) -> Result<()> {
-        self.ext_held = runs_of(&self.extents);
+        // While puts go before the walk the table is not known yet, and the head's entry is what says the runs (`Early::held`).
+        self.ext_held = match &self.early {
+            Some(e) => e.held.clone(),
+            None => runs_of(&self.extents),
+        };
         self.rehold()
     }
 

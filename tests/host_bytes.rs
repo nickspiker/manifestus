@@ -47,7 +47,8 @@ fn make(pa: &std::path::Path, pb: &std::path::Path) {
 
 /// BLAKE3 of a copy's whole image (the two copies are the same image), captured from the engine at 01f367f (2026-12-10, before the change).
 /// Still the image with the packs in the engine (2026-12-13): the run's reap window packs nothing unless the embedder turns packing on (`Vault::set_packing`), and this run does not. With it on the image is another from that window on.
-const IMAGE: [u8; 32] = [49, 143, 17, 254, 93, 243, 229, 130, 178, 243, 72, 104, 113, 8, 33, 202, 179, 175, 213, 121, 62, 169, 45, 21, 92, 65, 248, 217, 194, 90, 43, 232];
+/// Changed once, 2026-12-28, on the owner's word for puts before the open's walk (`Vault::puts_early`): every spine entry now says its held runs (`xn`, then `xs` and `xc` for each), four bytes on a vault with no extent. Nothing else of the image moved: the image before was [49, 143, 17, 254, 93, 243, 229, 130, ...], and an engine from before reads the new entries, passing over the names it does not know.
+const IMAGE: [u8; 32] = [242, 239, 251, 15, 34, 54, 177, 222, 223, 15, 122, 154, 159, 219, 50, 129, 175, 43, 29, 236, 138, 31, 74, 180, 180, 138, 30, 227, 10, 254, 183, 160];
 
 #[test]
 fn host_profile_image_is_byte_for_byte_what_it_was() {

@@ -613,7 +613,8 @@ fn a_failed_read_or_write_as_a_lazy_open_settles() {
             let value = val(990, 5_000);
             v.put(&key(990), &value, 3_000)?;
             model.insert(990, value);
-            assert!(v.settled());
+            // The put may go before the walk (tests/early.rs); the walk's own reads and its tail's writes are failed in turn here as the put's are.
+            v.settle()?;
             extents_hold(v)
         })
     });

@@ -379,6 +379,29 @@ pub struct Vault<A: BlockDev, B: BlockDev> {
     /// A reload of the committed head (a grow's barrier, a rescue, a restore) brings them back into the index, and the next commit unlinks them again (`unlinked_applied`: whether the index in RAM is without them now).
     unlinked: Vec<([u8; 32], [u8; 32], u64)>,
     unlinked_applied: bool,
+    /// Puts going before the open's walk is done ([`Self::puts_early`]); None once the walk is done, and on a vault whose head did not allow it.
+    early: Option<Early>,
+}
+
+/// Puts before the open's walk is done (the owner, 2026-12-28: an open that waits seconds for a walk before its first write is not good).
+/// What a put needs of the walk is where it may append, and the head's entry says that: the clean space from its plow to its reap plus the tract's length, which holds no live block in any committed generation (the tract's own invariant, which every append already rests on), less the runs held for the spine's residences (the root's) and for extents (the entry's `held`).
+/// So while the walk goes on, puts append there, under the fence, and commit. What reads the live set waits for the walk as before: a removal, a reap, a grow, a rescue, an extent's or a kernel's change.
+/// The walk reads the index as the head had it at the open. Early commits change nothing of that on the devices (they append into clean space, they move no block and zero none), and each one's delta is kept here and applied, in order, to the set the walk ends with.
+/// The price: until the walk is done the lap guard knows only the live blocks the walk has reached (`Vault::live` holds them as it goes), so an entry whose recorded reap was wrong is found when the walk ends, not before the append. Found then, with an early append on a live block, the open refuses as it does for any block the index names and cannot read.
+struct Early {
+    /// The plow and the reap of the head the open found: early appends went between this plow and `top`, inside this reap's clean space.
+    plow: u64,
+    reap: u64,
+    /// The furthest the plow went in an early put, landed or not.
+    top: u64,
+    /// The extents' runs as the head's entries have said them: what a restore of the head holds until the walk has found the leaves.
+    held: Vec<(u64, u64)>,
+    /// The deltas of the commits that landed early, in order.
+    deltas: Vec<crate::hamt::Delta>,
+    /// The live blocks as the head now counts them: the entry found at the open's count, moved by each early commit.
+    live: u64,
+    /// The room an early commit must leave ([`Vault::early_begin`]): less, and the put goes the ordinary way.
+    floor: u64,
 }
 
 /// The open's walk of the committed index, resumable: the pointers still to read and what the read ones gave.
@@ -455,6 +478,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             live: 0,
             eagle_time: now,
             kernels: Kernels::default(),
+            held: Some(Vec::new()),
         };
         ring.append(&entry)?;
         let tract = Tract {
@@ -490,6 +514,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             unlinked: Vec::new(),
             unlinked_applied: false,
             settling: None,
+            early: None,
         })
     }
 
@@ -607,6 +632,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             live: 0,
             eagle_time: now,
             kernels: Kernels::default(),
+            held: Some(Vec::new()),
         };
         ring.append(&entry)?;
         Ok(Self {
@@ -632,6 +658,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             unlinked: Vec::new(),
             unlinked_applied: false,
             settling: None,
+            early: None,
         })
     }
 
@@ -711,6 +738,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             Some(report) => {
                 // A repair open walks everything (that one exists to find what is broken), in one go.
                 v.settling = None;
+                v.early = None;
                 let mut live = LiveSet::default();
                 let mut stale = Vec::new();
                 let mut dangling = Vec::new();
@@ -758,7 +786,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         let hamt = Hamt::from_root(head.hamt_hash, head.hamt_lba);
         // TREE-ONLY OPEN (2026-09-12): the ordinary open reads the INDEX — nodes and leaves — and marks each leaf's furrows and extent runs live by position without reading them. It used to read every data block of every value to take its seal hash (a full read of the vault: 6 s on a phone with a season of kept waves, growing with each one).
         let settling = Some(Box::new(Settling { todo: hamt.walk_start(), visited: crate::hamt::Visited::new(tract.len), live_blocks: Vec::new(), referenced: Vec::new(), live: LiveSet::default(), stale: Vec::new() }));
-        Ok(Self {
+        let mut v = Self {
             ring,
             tract,
             hamt,
@@ -781,12 +809,54 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             unlinked: Vec::new(),
             unlinked_applied: false,
             settling,
-        })
+            early: None,
+        };
+        v.early_begin(&head)?;
+        Ok(v)
     }
 
-    /// Whether the open's walk is done: the live set known, the vault writable without waiting.
+    /// Whether the open's walk is done: the live set known, every write going without waiting.
     pub fn settled(&self) -> bool {
         self.settling.is_none()
+    }
+
+    /// Whether a put (a batch of puts too) goes now without waiting for the open's walk ([`Early`]): true while the walk is still to finish on a vault whose head says where its clean space is and which runs are held.
+    /// An embedder pacing the walk between requests lets puts thru while this holds and steps the walk in its idle time; every other write finishes the walk first, as before.
+    /// A put that finds no room this way (the fence, a full tract) finishes the walk itself and goes on as it always did.
+    pub fn puts_early(&self) -> bool {
+        self.early.is_some() && self.settling.is_some()
+    }
+
+    /// Early puts begun, where `head` (the committed head, just read) allows: it records its reap and its held runs.
+    /// An entry with no reap is of the format before the reap existed, and one with no held runs was written before that field or had no room for it: either way the walk is the only way to know, and nothing is begun.
+    fn early_begin(&mut self, head: &SpineEntry) -> Result<()> {
+        let (Some(reap), Some(held)) = (head.reap, head.held.clone()) else {
+            return Ok(());
+        };
+        // Nothing to walk (a genesis): settled at the first step, nothing to go early for.
+        if self.settling.as_ref().is_none_or(|s| s.todo.is_empty()) {
+            return Ok(());
+        }
+        self.tract.reap = reap;
+        self.head_reap = reap;
+        self.ext_held = held.clone();
+        self.rehold()?;
+        self.refence()?;
+        // Early puts reap nothing (a reap reads the live set), so they only spend clean space, and what they leave is what the ordinary ladder has to make room with once the walk is done.
+        // They leave half of what the open found, and never less than a reap needs to stage a window and land its commit (the window, the reap's reserve, and the 8 blocks the wedge probe of `finish_open_live` adds): a tract found with less than that takes no early put at all.
+        // Measured before the rule (tests/migrating_lazy.rs, a tract of 1024 blocks, 600 puts in one session): the early puts ran the clean space to nothing and the ordinary ladder that followed had no block to reap into; the put failed TractFull on a tract that was mostly dead blocks.
+        // WHY max: the larger of the two rooms is the one that must stay, not a limit on either.
+        let floor = (self.tract.clean_blocks() >> 1).max(self.reap_window() + self.reap_reserve() + 8);
+        self.early = Some(Early { plow: head.plow, reap, top: head.plow, held, deltas: Vec::new(), live: head.live, floor });
+        Ok(())
+    }
+
+    /// The live blocks the next entry records: the live set's count, or while puts go early the head's own count as the early commits have moved it.
+    fn live_count(&self) -> u64 {
+        match &self.early {
+            Some(e) => e.live,
+            None => self.live.len() as u64,
+        }
     }
 
     /// One step of a lazy open's walk ([`Self::open_lazy`]): a chunk of the index read; the last step finishes the open (the live set, the derived reap, the fence, the stale-pointer repair, the wedge probe — what the eager open does before it returns). True when settled. An error leaves the vault unsettled and readable; a Seal or Corrupt one is the eager open's refusal, met later — reopen with [`Self::open_repairing`].
@@ -808,15 +878,28 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             };
             if let Err(e) = r {
                 self.settling = Some(s);
+                // A block of the index that does not read: the refusal every write met before early puts existed. They stop here, and the walk is to do again from the head as it now stands (the early commits' deltas belonged to the walk given up).
+                if self.early.is_some() {
+                    self.unsettle()?;
+                }
                 return Err(e);
             }
-            drain_into(&mut s.live, &mut s.live_blocks, &mut s.referenced);
+            // While puts go early the finds go to the vault's own set, which is the lap guard's oracle: every live block the walk has reached is one no early append can take.
+            let into = if self.early.is_some() { &mut self.live } else { &mut s.live };
+            drain_into(into, &mut s.live_blocks, &mut s.referenced);
             if !s.todo.is_empty() {
                 self.settling = Some(s);
                 return Ok(false);
             }
         }
-        let Settling { live, stale, visited, .. } = *s;
+        let Settling { mut live, stale, visited, .. } = *s;
+        if let Some(early) = self.early.take() {
+            live = core::mem::take(&mut self.live);
+            if let Err(e) = self.early_end(early, &mut live) {
+                self.unsettle()?;
+                return Err(e);
+            }
+        }
         self.extents = visited.extents;
         if let Err(e) = self.finish_open_live(live, stale, Vec::new(), None) {
             // The open's tail refused or failed (an extent over a residence, a read): the vault is unsettled again, its walk to do from the start, as the doc above says.
@@ -825,6 +908,25 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             return Err(e);
         }
         Ok(true)
+    }
+
+    /// The walk is done on a vault whose puts went early: `live` is what the head found at the open had live, held here to the clean space those puts were let into, and then moved by each early commit's delta to what the head has live now.
+    /// A live block inside that clean space means the entry's reap was wrong. With no early append on such a block nothing is lost, and it is said as an event; with one, the block's content is gone and the open refuses, as it does for any block the index names and cannot read (`Vault::open_repairing` is the way on).
+    fn early_end(&mut self, early: Early, live: &mut LiveSet) -> Result<()> {
+        let len = self.tract.len;
+        let derived = derive_reap(early.plow, len, live);
+        if derived < early.reap {
+            for p in early.plow..early.top {
+                if live.is_referenced(p % len) {
+                    return Err(Error::Corrupt(format!("a put before the open's walk was appended at tract position {} on a block the index names: the head's entry recorded a reap of {} where the index allows {derived}", p % len, early.reap)));
+                }
+            }
+            self.ring.mirror().emit(crate::events::StorageEvent::EarlyReapShort { recorded: early.reap, derived });
+        }
+        for delta in early.deltas {
+            live.apply(delta);
+        }
+        Ok(())
     }
 
     /// The vault as [`Self::resume_unsettled`] makes it from the committed head, in place: nothing staged, the index at the head's root, the cursors the head's, no live set, the walk to do from the start.
@@ -841,6 +943,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             None => Vec::new(),
         };
         self.live = LiveSet::default();
+        self.early = None;
         self.extents = Vec::new();
         self.ext_held = Vec::new();
         self.pending_reap = None;
@@ -871,9 +974,9 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     }
 
     /// The end of a write call that is one whole thing to its caller (a put, a batch, a removal, a grow, an extent's reserve): any error leaves the engine at its committed head.
-    /// A vault whose open's walk is not done has written nothing and has nothing to put back.
+    /// A vault whose open's walk is not done has written nothing and has nothing to put back, unless its puts go early.
     fn whole<T>(&mut self, r: Result<T>) -> Result<T> {
-        if r.is_err() && self.settling.is_none() {
+        if r.is_err() && (self.settling.is_none() || self.early.is_some()) {
             self.restore_head()?;
         }
         r
@@ -1160,6 +1263,20 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     }
 
     fn apply_batch_unmended(&mut self, items: &[(&[u8; 32], Option<&[u8]>)], now: i64) -> Result<()> {
+        // Puts alone, on a vault whose puts go before the walk ([`Early`]): tried so first.
+        if self.puts_early() && items.iter().all(|(_, value)| value.is_some()) {
+            let r = self.apply_puts_early(items, now);
+            if let Some(e) = &mut self.early {
+                // WHY max: the furthest any early put reached, this one's reach kept even where it is rolled back below.
+                e.top = e.top.max(self.tract.plow);
+            }
+            match r {
+                Ok(()) => return Ok(()),
+                // No room this way (the fence, the clean space): the head as it was, and the batch goes the ordinary way below, whose ladder reaps, rescues and grows with the live set the walk gives it.
+                Err(Error::Fenced(_)) | Err(Error::TractFull) => self.restore_head()?,
+                Err(e) => return Err(e),
+            }
+        }
         // A lazy open's walk first: a write needs the live set (see open_lazy).
         self.settle()?;
         if items.is_empty() {
@@ -1196,6 +1313,28 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             self.commit(now)?;
         }
         self.maybe_reap(now)?;
+        Ok(())
+    }
+
+    /// A batch of puts on a vault whose puts go before the walk: each one appended (one already the committed value is skipped, as ever), then one commit. No ladder: a refusal for want of room comes back as it is, nothing landed, and the caller finishes the walk and takes the ordinary way.
+    fn apply_puts_early(&mut self, items: &[(&[u8; 32], Option<&[u8]>)], now: i64) -> Result<()> {
+        let mut dirty = false;
+        for &(key, value) in items {
+            let Some(value) = value else { continue };
+            if self.holds_committed(key, value)? {
+                continue;
+            }
+            let Self { ring, tract, hamt, live, furrows_always, .. } = self;
+            if *furrows_always {
+                hamt.put_furrows(ring.mirror(), tract, live, key, value)?;
+            } else {
+                hamt.put(ring.mirror(), tract, live, key, value)?;
+            }
+            dirty = true;
+        }
+        if dirty {
+            self.commit_told(now).1?;
+        }
         Ok(())
     }
 
@@ -1427,17 +1566,33 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     /// All or nothing in RAM as on the device. A commit refused for want of room (Fenced, TractFull) leaves the index as it stood, for its caller's ladder. One that fails any other way (a device that refuses or fails a write, a block that does not read) leaves the engine at the committed head (`restore_head`): the newest entry that landed, which is this commit's own where it was the upkeep after it that failed (a residence's erase, a root entry).
     /// Until 2026-12-11 a failed write left the index in RAM naming the blocks that never landed, and every read failed until the vault was opened again.
     pub fn commit(&mut self, now: i64) -> Result<()> {
+        if self.puts_early() {
+            // A commit asked for by itself while puts go before the walk: an early one where it leaves the room (`Early::floor`), else the walk finished and the ordinary one. Nothing is provisional here (every write call commits its own), so the head is the state either way.
+            match self.commit_told(now).1 {
+                Err(Error::Fenced(_)) | Err(Error::TractFull) => {
+                    self.restore_head()?;
+                    self.settle()?;
+                }
+                r => return r,
+            }
+        }
         self.commit_told(now).1
     }
 
     /// [`Self::commit`], and whether its spine entry landed. An error after the entry landed is the upkeep's (the fence's read back, a residence's erase, a root entry): the generation is committed all the same, and a caller that keeps something in RAM beside the index (the extents' table) must take it as committed.
     fn commit_told(&mut self, now: i64) -> (bool, Result<()>) {
-        // A lazy open's walk first: a write needs the live set (see open_lazy).
-        if let Err(e) = self.settle() {
-            return (false, Err(e));
+        // A lazy open's walk first, unless puts go before it ([`Early`]): a write needs the live set (see open_lazy).
+        if !self.puts_early() {
+            if let Err(e) = self.settle() {
+                return (false, Err(e));
+            }
         }
         let mut landed = false;
         let r = self.commit_unmended(now, &mut landed);
+        if let Some(e) = &mut self.early {
+            // WHY max: the furthest any early put reached (`Early::top`), kept before a failed commit's restore takes the plow back.
+            e.top = e.top.max(self.tract.plow);
+        }
         (landed, self.whole_unless_refused(r))
     }
 
@@ -1468,6 +1623,15 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
                 Err(e) => return Err(e),
             }
         };
+        // An early commit leaves the room the ordinary ladder will need (`Early::floor`): refused here, flushed and with no entry written, it is nothing on the devices that any generation names.
+        if let Some(e) = &self.early {
+            let clean = self.tract.clean_blocks();
+            // WHY min: an append needs both, the clean space and the fence's room, so the room there is to spend is the lesser.
+            let room = self.tract.fence_room().map_or(clean, |f| f.min(clean));
+            if room < e.floor {
+                return Err(Error::TractFull);
+            }
+        }
         // The staged reap retires its window only now: the flush above landed in clean space that still excluded the window's originals, and the entry below records the advanced cursor.
         if let Some(r) = self.pending_reap.take() {
             self.tract.reap = r;
@@ -1480,7 +1644,19 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             (head.gen, head.body_hash())
         };
         // The delta applied only now, with every refusal and every staging behind it and the entry's write next: the entry records the live count, and what each position was is kept for a write that fails.
-        let applied = self.live.apply_kept(self.hamt.take_delta());
+        // While puts go early the live set is the walk's, still filling: the delta is kept for the walk's end ([`Early`]) once the entry has landed, and the count is the head's moved by it.
+        let delta = self.hamt.take_delta();
+        let (applied, kept, live_now) = match &self.early {
+            Some(e) => {
+                // Every block a put retires was live and counted: the count less the retired is never below zero on a sound vault, and one that is not is caught by the arithmetic's own panic in a checked build.
+                let n = e.live + delta.added.len() as u64 - delta.removed.len() as u64;
+                (None, Some(delta), n)
+            }
+            None => {
+                let applied = self.live.apply_kept(delta);
+                (Some(applied), None, self.live.len() as u64)
+            }
+        };
         let entry = SpineEntry {
             gen: head_gen + 1,
             prev_hash: head_hash,
@@ -1490,18 +1666,26 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             hamt_lba: root_lba,
             plow: self.tract.plow,
             reap: Some(self.tract.reap),
-            live: self.live.len() as u64,
+            live: live_now,
             eagle_time: now,
             kernels,
+            // The extents' runs held now: every run the index being committed names, and at most a run its commit lets go (the table follows the commit, `vault/extents.rs`).
+            held: Some(held_joined(&self.ext_held)),
         };
         if let Err(e) = self.ring.append(&entry) {
             // The entry did not land: the live set is the head's again, and the rest of the engine with it, whatever kind of error the device gave.
-            self.live.unapply(applied);
+            if let Some(applied) = applied {
+                self.live.unapply(applied);
+            }
             self.restore_head()?;
             return Err(e);
         }
         // Landed: this is the committed head from here.
         *landed = true;
+        if let (Some(e), Some(delta)) = (&mut self.early, kept) {
+            e.deltas.push(delta);
+            e.live = live_now;
+        }
         self.head_reap = self.tract.reap;
         self.pending_kernels = None;
         self.unlinked = Vec::new();
@@ -1976,10 +2160,12 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             hamt_lba: head.hamt_lba,
             plow: head.plow,
             reap: head.reap,
-            live: self.live.len() as u64,
+            live: self.live_count(),
             eagle_time: now,
             // The head's root, so the head's kernels where the head's root has them.
             kernels: head.kernels.clone(),
+            // And the head's held runs: the root is the head's, so the extents are.
+            held: head.held.clone(),
         };
         self.ring.append(&entry)?;
         self.refence()
@@ -2267,6 +2453,21 @@ fn fence_from(budgets_newest_first: &[u64]) -> Option<u64> {
         return None; // genesis era: fewer than K generations exist
     }
     budgets_newest_first.iter().copied().min()
+}
+
+/// Runs in order of position with neighbours and overlaps joined: the fewest runs that name the same blocks, for a spine entry's `held`.
+fn held_joined(runs: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut sorted: Vec<(u64, u64)> = runs.iter().copied().filter(|&(_, n)| n != 0).collect();
+    sorted.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (s, n) in sorted {
+        match out.last_mut() {
+            // WHY max: two runs that share blocks end where the longer of them ends. The runs are the vault's own, each inside the tract, so the sums hold.
+            Some((ls, ln)) if s <= *ls + *ln => *ln = (*ln).max(s + n - *ls),
+            _ => out.push((s, n)),
+        }
+    }
+    out
 }
 
 /// The maximal monotone reap whose clean region [plow, reap + len) holds no live block:

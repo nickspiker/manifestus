@@ -66,7 +66,7 @@ fn an_entry_with_kernels_round_trips_and_one_without_is_unchanged() {
     assert!(!k.proven && k.before.is_none());
     // The codec, both ways, with every field present.
     let full = Kernels { active: Some(place.clone()), proven: true, before: Some(manifestus::KernelPlace { sig: VsfType::gm(vec![9; 200]), ..place.clone() }) };
-    let e = SpineEntry { gen: 7, prev_hash: [3; 32], ring_log2: R_LOG2, tract_blocks: 4096, hamt_hash: [4; 32], hamt_lba: 5, plow: 900, reap: Some(10), live: 20, eagle_time: 30, kernels: full };
+    let e = SpineEntry { gen: 7, prev_hash: [3; 32], ring_log2: R_LOG2, tract_blocks: 4096, hamt_hash: [4; 32], hamt_lba: 5, plow: 900, reap: Some(10), live: 20, eagle_time: 30, kernels: full, held: None };
     assert_eq!(SpineEntry::decode(&e.encode()).unwrap(), e);
     // An entry that places no kernel carries no field of one: the same bytes as an entry written before the fields existed.
     let none = SpineEntry { kernels: Kernels::default(), ..e.clone() };
@@ -79,7 +79,7 @@ fn an_entry_with_kernels_round_trips_and_one_without_is_unchanged() {
 #[test]
 fn a_decoded_place_is_held_to_the_tract_and_its_size() {
     let place = manifestus::KernelPlace { hash: [1; 32], sig: sig(0), size: 2 * manifestus::hamt::furrow_capacity() as u64, runs: vec![(10, 2)] };
-    let entry = |k: Kernels| SpineEntry { gen: 7, prev_hash: [3; 32], ring_log2: R_LOG2, tract_blocks: 64, hamt_hash: [4; 32], hamt_lba: 5, plow: 60, reap: Some(10), live: 20, eagle_time: 30, kernels: k };
+    let entry = |k: Kernels| SpineEntry { gen: 7, prev_hash: [3; 32], ring_log2: R_LOG2, tract_blocks: 64, hamt_hash: [4; 32], hamt_lba: 5, plow: 60, reap: Some(10), live: 20, eagle_time: 30, kernels: k, held: None };
     let with = |p: manifestus::KernelPlace| SpineEntry::decode(&entry(Kernels { active: Some(p), proven: false, before: None }).encode());
     assert!(with(place.clone()).is_ok());
     assert!(with(manifestus::KernelPlace { runs: vec![(63, 2)], ..place.clone() }).is_err(), "a run past the tract");

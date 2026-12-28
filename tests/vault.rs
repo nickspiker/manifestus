@@ -964,12 +964,14 @@ fn lazy_open_reads_at_once_and_settles_to_the_eager_state() {
     assert!(missing.is_empty() && extra.is_empty(), "the live set agrees with the index");
     drop(v);
 
-    // A write before the walk is done finishes it first, then lands.
+    // A removal before the walk is done finishes it first, then lands. A put goes before the walk (tests/early.rs) and the walk still ends where the eager open does.
     let a = FileDev::open(&pa).unwrap();
     let b = FileDev::open(&pb).unwrap();
     let mut v = Vault::open_lazy(Mirror::new(a, b), HOST_RING_LOG2, 4_000, DeletePolicy::UnlinkOnly).unwrap();
     v.put(&key(5000), &val(5000), 4_000).unwrap();
+    assert!(v.delete(&key(8), 4_001).unwrap());
     assert!(v.settled());
+    v.put(&key(8), &val(8), 4_002).unwrap();
     drop(v);
     let a = FileDev::open(&pa).unwrap();
     let b = FileDev::open(&pb).unwrap();
