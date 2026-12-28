@@ -85,8 +85,6 @@ pub struct Mirror<A: BlockDev, B: BlockDev> {
     keep: Vec<u64>,
     /// The most blocks the cache holds ([`Mirror::with_cache_blocks`]).
     cache_most: usize,
-    /// Whether [`Self::read_many_warm`] may take the device's warm path: the opener's choice ([`Self::with_warm_walk`]), off unless it asks.
-    warm_walk: bool,
 }
 
 /// Blocks the index cache holds unless the opener says otherwise ([`Mirror::with_cache_blocks`]): 4 MB.
@@ -105,19 +103,12 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
             uses: 0,
             keep: Vec::new(),
             cache_most: CACHE_BLOCKS,
-            warm_walk: false,
         }
     }
 
     /// Attach an event sink. Builder-style so no construction call site changes — the default is silent.
     pub fn with_events(mut self, sink: Box<dyn EventSink>) -> Self {
         self.events = sink;
-        self
-    }
-
-    /// The opener's word that the open's index walk may read by the device's warm path ([`BlockDev::read_many_warm`]): a walk that read warm vouches for the tree it read and not for the media's copy of it (host.rs, "The warm descriptor"), so it is the opener's to choose.
-    pub fn with_warm_walk(mut self, warm: bool) -> Self {
-        self.warm_walk = warm;
         self
     }
 
@@ -151,7 +142,6 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
             uses: 0,
             keep: Vec::new(),
             cache_most: CACHE_BLOCKS,
-            warm_walk: false,
         })
     }
 
@@ -507,21 +497,6 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
         }
         if let Some(b) = self.b.as_mut() {
             return b.read_many(lbas, out);
-        }
-        Err(Error::Corrupt("mirror has no devices".into()))
-    }
-
-    /// [`Self::read_many`] by the first healthy device's warm path ([`BlockDev::read_many_warm`]), and whether the blocks came that way; with appends staged, block by block and never warm, and never warm unless the opener asked ([`Self::with_warm_walk`]).
-    pub fn read_many_warm(&mut self, lbas: &[u64], out: &mut [Block]) -> Result<bool> {
-        if !self.warm_walk || !self.pending.is_empty() {
-            self.read_many(lbas, out)?;
-            return Ok(false);
-        }
-        if let Some(a) = self.a.as_mut() {
-            return a.read_many_warm(lbas, out);
-        }
-        if let Some(b) = self.b.as_mut() {
-            return b.read_many_warm(lbas, out);
         }
         Err(Error::Corrupt("mirror has no devices".into()))
     }

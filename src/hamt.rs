@@ -1218,39 +1218,20 @@ impl Hamt {
         let part: Vec<WalkItem> = todo.split_off(todo.len().saturating_sub(most));
         let lbas: Vec<u64> = part.iter().map(|f| f.0).collect();
         let mut blocks: Vec<Block> = alloc::vec![ZERO_BLOCK; part.len()];
-        // THE WALK READS WARM (2026-12-27): by the host's own cache of the file where the device keeps a way to it (`FileDev`'s buffered descriptor), so an open after the first one since the machine started reads the index from RAM.
-        // Photon's desktop vault: 11.8 thousand index blocks cost 4.3 s an open under O_DIRECT, a third of a millisecond each with no gain from reads in flight together, and no write lands until the walk ends.
-        // Every block is checked against the hash its parent names, as before; one that came warm and does not check is read again from the media before the walk decides anything on it (below).
-        let warm = match tract.read_many_warm(mirror, &lbas, &mut blocks) {
-            Ok(warm) => warm,
-            Err(e) => {
-                todo.extend(part);
-                return Err(e);
-            }
-        };
-        // The blocks read again from the media, by their place in the step.
-        let mut fresh: Vec<(usize, Block)> = Vec::new();
+        if let Err(e) = tract.read_many(mirror, &lbas, &mut blocks) {
+            todo.extend(part);
+            return Err(e);
+        }
         // A step that refuses leaves the walk exactly as it was before the step: the pointers back on the list, the step's finds and its marks taken back.
         // WHY: a refusal (a torn block, a block reached twice) is the open's refusal, and a caller may ask again (`Vault::settle` runs before every write). Until 2026-12-10 a refused step had already taken its pointers off the list, so the next call walked on without them and settled on a live set that lacked whatever lay under them: the vault then took writes, and the reap would have treated those values' blocks as dead.
         let marks = (todo.len(), out.len(), referenced.len(), stale.len(), visited.extents.len());
         // The position the item being processed has marked reached and not yet recorded in `out` or `stale`.
         let mut pending: Option<u64> = None;
         let mut step = || -> Result<()> {
-            for (i, (&(lba, hash, route, depth), buf)) in part.iter().zip(&blocks).enumerate() {
+            for (&(lba, hash, route, depth), buf) in part.iter().zip(&blocks) {
                 // Decoded before the position is marked: a pack is arrived at once for each slot of its node that names it, and only its first arrival marks it and counts it live.
                 // A block that fails here has marked nothing, so the step's undoing below has nothing of it to take back.
-                let doc = match doc_of(buf, lba, &hash, tract.len) {
-                    Ok(Some(doc)) => Some(doc),
-                    // A warm block that is zeros or fails its check says nothing about the media (the host's cache may hold a page from before the block was written): the media is read, and its answer is the walk's.
-                    _ if warm => {
-                        let mut again = ZERO_BLOCK;
-                        tract.read(mirror, lba, &mut again)?;
-                        let doc = doc_of(&again, lba, &hash, tract.len)?;
-                        fresh.push((i, again));
-                        doc
-                    }
-                    other => other?,
-                };
+                let doc = doc_of(buf, lba, &hash, tract.len)?;
                 let first = visited.arrive(lba, doc.as_ref())?;
                 if first {
                     pending = Some(lba);
@@ -1312,8 +1293,7 @@ impl Hamt {
             return Err(e);
         }
         // What the step read is what the gets after the open walk thru: into the index cache while it has room (Mirror::keep_read), so the walk's reads are not made a second time.
-        for (i, (item, buf)) in part.iter().zip(&blocks).enumerate() {
-            let buf = fresh.iter().find(|(f, _)| *f == i).map_or(buf, |(_, b)| b);
+        for (item, buf) in part.iter().zip(&blocks) {
             mirror.keep_read(tract.base + item.0, buf);
         }
         Ok(())
@@ -2682,72 +2662,6 @@ mod tests {
         let mut keys = Vec::new();
         h.walk_keys(&mut m, &t, &mut keys).unwrap();
         assert!(keys.is_empty(), "an extent is no key of the vault's");
-    }
-
-    /// A device with a warm path that may lie: `media` is what the device holds, `warm` what the host's cache of it answers ([`BlockDev::read_many_warm`]).
-    struct WarmDev {
-        media: Vec<Block>,
-        warm: Vec<Block>,
-    }
-
-    impl BlockDev for WarmDev {
-        fn block_count(&self) -> u64 {
-            self.media.len() as u64
-        }
-        fn read(&mut self, lba: u64, buf: &mut Block) -> Result<()> {
-            *buf = self.media[lba as usize];
-            Ok(())
-        }
-        fn write(&mut self, lba: u64, buf: &Block) -> Result<()> {
-            self.media[lba as usize] = *buf;
-            Ok(())
-        }
-        fn flush(&mut self) -> Result<()> {
-            Ok(())
-        }
-        fn read_many_warm(&mut self, lbas: &[u64], out: &mut [Block]) -> Result<bool> {
-            for (&lba, b) in lbas.iter().zip(out.iter_mut()) {
-                *b = self.warm[lba as usize];
-            }
-            Ok(true)
-        }
-    }
-
-    /// The walk reads warm, and a warm block that is zeros or another block's bytes is read again from the media: the walk's answer is the media's, whatever the host's cache held.
-    #[test]
-    fn a_warm_block_that_does_not_check_is_read_from_the_media() {
-        let (a, b) = (encode_lone(&[0u8; 32], b"first"), encode_lone(&[0x40u8; 32], b"second"));
-        let root = node_block(0, &[(0, sealed_hp(&a).unwrap(), 1), (1, sealed_hp(&b).unwrap(), 2)]);
-        let mut media = alloc::vec![ZERO_BLOCK; TRACT as usize];
-        (media[0], media[1], media[2]) = (root, a, b);
-        let tract = Tract { base: 0, len: TRACT, plow: TRACT, reap: 0, fence_limit: None, reserve_waived: false, held: Vec::new(), back: false };
-        let walk_as = |media: &Vec<Block>, warm: Vec<Block>, asked: bool| {
-            let mut m = Mirror::from_parts(Some(WarmDev { media: media.clone(), warm }), None::<MemDev>).unwrap().with_warm_walk(asked);
-            let mut h = Hamt::from_root(sealed_hp(&root).unwrap(), 0);
-            let (mut live, mut referenced, mut stale) = (Vec::new(), Vec::new(), Vec::new());
-            h.walk_tree_collect(&mut m, &tract, &mut live, &mut referenced, &mut stale).map(|_| (live.len(), stale.len()))
-        };
-        let walk = |media: &Vec<Block>, warm: Vec<Block>| walk_as(media, warm, true);
-        assert_eq!(walk(&media, media.clone()).unwrap(), (3, 0), "a warm copy that is the media");
-        // A page from before the block was written (zeros), and one holding the block that was there before (another sealed block).
-        let mut old = media.clone();
-        (old[1], old[2]) = (ZERO_BLOCK, a);
-        assert_eq!(walk(&media, old).unwrap(), (3, 0), "the media answers for a warm block that does not check");
-        // A warm root that is zeros: read again too, and the tree under it walked.
-        let mut blank = media.clone();
-        blank[0] = ZERO_BLOCK;
-        assert_eq!(walk(&media, blank).unwrap(), (3, 0));
-        // Where the media holds zeros and the warm copy does too, the pointer is stale, as on a device with no warm path; where the media holds another block's bytes the walk refuses, as it always did.
-        let mut gone = media.clone();
-        gone[2] = ZERO_BLOCK;
-        assert_eq!(walk(&gone, gone.clone()).unwrap(), (2, 1));
-        let mut wrong = media.clone();
-        wrong[2] = a;
-        assert!(walk(&wrong, wrong.clone()).is_err());
-        // THE LIMIT, stated: a warm block that checks is taken, and the media under it is not read, so a walk on a warm open vouches for the tree it read and not for the media's copy of it.
-        assert_eq!(walk(&gone, media.clone()).unwrap(), (3, 0));
-        // An opener that did not ask reads the media and nothing else.
-        assert_eq!(walk_as(&gone, media.clone(), false).unwrap(), (2, 1));
     }
 
     fn node_block(depth: u8, children: &[(usize, [u8; 32], u64)]) -> Block {

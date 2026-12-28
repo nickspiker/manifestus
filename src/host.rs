@@ -4,8 +4,7 @@
 //!
 //! Page cache vs the verify discipline: a buffered read-back verifies RAM, not media — verification theater. FileDev therefore opens O_DIRECT on Linux/Android (4096-aligned scratch buffer satisfies the alignment contract), F_NOCACHE on macOS (Darwin has no O_DIRECT), and falls back to buffered + a data-sync flush everywhere else — Windows (std exposes no cache-bypass) and O_DIRECT-refusing filesystems (tmpfs in CI). [`FileDev::direct`] reports which mode is live.
 //!
-//! The warm descriptor (2026-12-27): where the first descriptor is O_DIRECT, a second one on the same file is read-only and buffered, and only [`BlockDev::read_many_warm`] reads by it. The open's index walk is its one caller: every block it reads is checked against the hash its parent names, and one that does not check is read again by the first descriptor before the walk decides anything on it, so a page the host kept from before a block was written costs one more read and can hide nothing. Nothing is ever written by it and no read-back goes by it, so a write is still verified against the media. What it buys: the walk of an index the host has read before comes from RAM (Photon's desktop vault, 11.8 thousand blocks: 4.3 s an open by the first descriptor, where reads in flight together gain nothing).
-//!
+//! Durability//!
 //! Durability: `flush` is fdatasync on Linux/Android, F_FULLFSYNC on macOS (Darwin's plain fsync does not flush the drive cache), and `File::sync_data` (→ FlushFileBuffers) on Windows.
 //!
 //! Positioned I/O: Unix uses `FileExt::{read_exact_at, write_all_at}` (these loop internally); Windows uses `FileExt::{seek_read, seek_write}` looped here to fill a whole block (the Windows calls may return short).
@@ -34,8 +33,6 @@ pub struct FileDev {
     scratch: Box<AlignedBlock>,
     /// The aligned bounce buffer for runs (O_DIRECT wants aligned memory), grown to the longest run seen.
     run: Vec<AlignedBlock>,
-    /// A second, read-only, BUFFERED descriptor on the same file, held where the first one bypasses the page cache: [`BlockDev::read_many_warm`] reads by it (the module doc, "The warm descriptor").
-    warm: Option<File>,
 }
 
 impl FileDev {
@@ -78,7 +75,6 @@ impl FileDev {
             direct,
             scratch: Box::new(AlignedBlock([0u8; BLOCK])),
             run: Vec::new(),
-            warm: if direct { open_warm(path) } else { None },
         })
     }
 
@@ -206,39 +202,6 @@ impl BlockDev for FileDev {
         read_scattered(&self.file, self.direct, lbas, out)
     }
 
-    fn read_many_warm(&mut self, lbas: &[u64], out: &mut [Block]) -> Result<bool> {
-        let Some(warm) = self.warm.as_ref() else {
-            self.read_many(lbas, out)?;
-            return Ok(false);
-        };
-        for &lba in lbas {
-            self.bounds(lba)?;
-        }
-        // What the host holds in RAM is taken on this thread, a copy each, and only the blocks it does not hold go to the readers: eight threads started for a step of blocks that were all in RAM cost more than the copies did (40 µs a block against 3, Photon's desktop vault).
-        let mut missed: Vec<usize> = Vec::new();
-        for (i, (&lba, b)) in lbas.iter().zip(out.iter_mut()).enumerate() {
-            if !read_block_if_held(warm, b, lba * BLOCK as u64) {
-                missed.push(i);
-            }
-        }
-        if missed.is_empty() {
-            return Ok(true);
-        }
-        if missed.len() < 2 * READERS {
-            for &i in &missed {
-                read_block_at(warm, &mut out[i], lbas[i] * BLOCK as u64)?;
-            }
-            return Ok(true);
-        }
-        let want: Vec<u64> = missed.iter().map(|&i| lbas[i]).collect();
-        let mut got: Vec<Block> = vec![[0u8; BLOCK]; want.len()];
-        read_scattered(warm, false, &want, &mut got)?;
-        for (&i, b) in missed.iter().zip(&got) {
-            out[i] = *b;
-        }
-        Ok(true)
-    }
-
     fn grow(&mut self, new_blocks: u64) -> Result<()> {
         FileDev::grow(self, new_blocks)
     }
@@ -340,38 +303,6 @@ fn write_block_at(file: &File, buf: &[u8], off: u64) -> Result<()> {
         done += n;
     }
     Ok(())
-}
-
-/// One block of a buffered descriptor if the host holds it in RAM, with no wait for the media (`preadv2` with `RWF_NOWAIT`); false where it does not, where the read came short, and where the kernel or the filesystem has no such read, and the caller reads it the waiting way.
-fn read_block_if_held(file: &File, buf: &mut Block, off: u64) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: BLOCK };
-        // SAFETY: one iovec naming `buf`, a whole block this call alone borrows, on a descriptor open for the length of the call.
-        let n = unsafe { libc::preadv2(file.as_raw_fd(), &iov, 1, off as libc::off_t, libc::RWF_NOWAIT) };
-        return n == BLOCK as isize;
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (file, buf, off);
-        false
-    }
-}
-
-/// The warm descriptor: the same file, read-only and buffered, told its reads are scattered so the kernel reads nothing ahead of them. None where the open is refused, and off Linux and Android (the first descriptor is the only one there).
-fn open_warm(path: &Path) -> Option<File> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        let f = OpenOptions::new().read(true).open(path).ok()?;
-        // The advice is a hint: a kernel that refuses it reads ahead of some reads, and nothing read differs.
-        unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
-        return Some(f);
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        let _ = path;
-        None
-    }
 }
 
 /// Open read-write, preferring cache-bypass: O_DIRECT on Linux/Android, F_NOCACHE on macOS, buffered elsewhere (Windows, or when the filesystem refuses — tmpfs).
