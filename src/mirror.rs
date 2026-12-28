@@ -83,9 +83,13 @@ pub struct Mirror<A: BlockDev, B: BlockDev> {
     uses: u64,
     /// Staged positions whose blocks join the cache once written and verified ([`Mirror::keep_cached`]): the index nodes a commit writes, which the next walk reads first (2026-11-22, ferros's Pro: each commit's new nodes were read back from the media a block a call by the next batch's walks).
     keep: Vec<u64>,
+    /// The most blocks the cache holds ([`Mirror::with_cache_blocks`]).
+    cache_most: usize,
+    /// Whether [`Self::read_many_warm`] may take the device's warm path: the opener's choice ([`Self::with_warm_walk`]), off unless it asks.
+    warm_walk: bool,
 }
 
-/// Blocks the index cache holds: 4 MB.
+/// Blocks the index cache holds unless the opener says otherwise ([`Mirror::with_cache_blocks`]): 4 MB.
 const CACHE_BLOCKS: usize = 1 << 10;
 
 impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
@@ -100,6 +104,8 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
             cache: Vec::new(),
             uses: 0,
             keep: Vec::new(),
+            cache_most: CACHE_BLOCKS,
+            warm_walk: false,
         }
     }
 
@@ -107,6 +113,25 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
     pub fn with_events(mut self, sink: Box<dyn EventSink>) -> Self {
         self.events = sink;
         self
+    }
+
+    /// The opener's word that the open's index walk may read by the device's warm path ([`BlockDev::read_many_warm`]): a walk that read warm vouches for the tree it read and not for the media's copy of it (host.rs, "The warm descriptor"), so it is the opener's to choose.
+    pub fn with_warm_walk(mut self, warm: bool) -> Self {
+        self.warm_walk = warm;
+        self
+    }
+
+    /// The most blocks the index cache may hold, for an opener with the memory to keep a whole index: a host vault of gigabytes holds its tree in some thousands of blocks, and at the default every get read most of its walk from the media again (photon, 2026-12-27: 2 to 3 ms a get on a SATA SSD).
+    pub fn with_cache_blocks(mut self, most: usize) -> Self {
+        self.cache_most = most;
+        self
+    }
+
+    /// A block just read from the media at `lba` joins the cache while there is room, and puts nothing out: the open's walk reads the whole tree ([`crate::hamt::Hamt::walk_tree_step`]), and the gets after it find their nodes here.
+    pub fn keep_read(&mut self, lba: u64, b: &Block) {
+        if self.cache.len() < self.cache_most && !self.pending.iter().flatten().any(|(l, _)| *l == lba) {
+            self.cache_put(lba, b);
+        }
     }
 
     /// Assemble from whatever survived open — a missing mirror starts the session degraded. Errors if neither device is present.
@@ -125,6 +150,8 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
             cache: Vec::new(),
             uses: 0,
             keep: Vec::new(),
+            cache_most: CACHE_BLOCKS,
+            warm_walk: false,
         })
     }
 
@@ -175,7 +202,7 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
                 *self.cache[i].2 = *b;
             }
             Err(_) => {
-                if self.cache.len() >= CACHE_BLOCKS {
+                if self.cache.len() >= self.cache_most {
                     let oldest = (0..self.cache.len()).min_by_key(|&i| self.cache[i].1).unwrap();
                     self.cache.remove(oldest);
                 }
@@ -207,7 +234,7 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
             }
             Err(_) => {
                 self.read(lba, buf)?;
-                if self.cache.len() >= CACHE_BLOCKS {
+                if self.cache.len() >= self.cache_most {
                     let oldest = (0..self.cache.len()).min_by_key(|&i| self.cache[i].1).unwrap();
                     self.cache.remove(oldest);
                 }
@@ -480,6 +507,21 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
         }
         if let Some(b) = self.b.as_mut() {
             return b.read_many(lbas, out);
+        }
+        Err(Error::Corrupt("mirror has no devices".into()))
+    }
+
+    /// [`Self::read_many`] by the first healthy device's warm path ([`BlockDev::read_many_warm`]), and whether the blocks came that way; with appends staged, block by block and never warm, and never warm unless the opener asked ([`Self::with_warm_walk`]).
+    pub fn read_many_warm(&mut self, lbas: &[u64], out: &mut [Block]) -> Result<bool> {
+        if !self.warm_walk || !self.pending.is_empty() {
+            self.read_many(lbas, out)?;
+            return Ok(false);
+        }
+        if let Some(a) = self.a.as_mut() {
+            return a.read_many_warm(lbas, out);
+        }
+        if let Some(b) = self.b.as_mut() {
+            return b.read_many_warm(lbas, out);
         }
         Err(Error::Corrupt("mirror has no devices".into()))
     }

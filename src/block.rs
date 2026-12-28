@@ -44,6 +44,13 @@ pub trait BlockDev: Send {
         Ok(())
     }
 
+    /// [`Self::read_many`] by whatever cache of the device's blocks the host keeps across processes, and whether the blocks came that way (`Ok(true)`). Default: `read_many`, `Ok(false)`.
+    /// ONLY FOR A READER THAT HOLDS EACH BLOCK'S HASH: a block that came this way and does not check is read again from the media before anything is decided on it ([`crate::hamt::Hamt::walk_tree_step_of`]).
+    fn read_many_warm(&mut self, lbas: &[u64], out: &mut [Block]) -> Result<bool> {
+        self.read_many(lbas, out)?;
+        Ok(false)
+    }
+
     /// TRIM hint. No-op on host (filesystem's problem); kernel profile forwards to UFS/SD on tract wrap boundaries per RING.md.
     fn discard(&mut self, _lba: u64, _count: u64) -> Result<()> {
         Ok(())
@@ -105,6 +112,9 @@ impl<D: BlockDev + ?Sized> BlockDev for &mut D {
     }
     fn read_many(&mut self, lbas: &[u64], out: &mut [Block]) -> Result<()> {
         (**self).read_many(lbas, out)
+    }
+    fn read_many_warm(&mut self, lbas: &[u64], out: &mut [Block]) -> Result<bool> {
+        (**self).read_many_warm(lbas, out)
     }
     fn discard(&mut self, lba: u64, count: u64) -> Result<()> {
         (**self).discard(lba, count)

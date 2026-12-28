@@ -791,13 +791,20 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
 
     /// One step of a lazy open's walk ([`Self::open_lazy`]): a chunk of the index read; the last step finishes the open (the live set, the derived reap, the fence, the stale-pointer repair, the wedge probe — what the eager open does before it returns). True when settled. An error leaves the vault unsettled and readable; a Seal or Corrupt one is the eager open's refusal, met later — reopen with [`Self::open_repairing`].
     pub fn settle_step(&mut self) -> Result<bool> {
+        self.settle_step_of(crate::hamt::WALK_STEP)
+    }
+
+    /// [`Self::settle_step`] reading at most `most` blocks of the index ([`Hamt::walk_tree_step_of`]); `most` of zero would never end the walk, so it is taken as one.
+    pub fn settle_step_of(&mut self, most: usize) -> Result<bool> {
+        // WHY max: a step of no pointers leaves the work list as it was, and the caller's loop would never end.
+        let most = most.max(1);
         let Some(mut s) = self.settling.take() else {
             return Ok(true);
         };
         if !s.todo.is_empty() {
             let r = {
                 let Self { ring, tract, .. } = &mut *self;
-                Hamt::walk_tree_step(ring.mirror(), tract, &mut s.todo, &mut s.visited, &mut s.live_blocks, &mut s.referenced, &mut s.stale)
+                Hamt::walk_tree_step_of(ring.mirror(), tract, &mut s.todo, &mut s.visited, &mut s.live_blocks, &mut s.referenced, &mut s.stale, most)
             };
             if let Err(e) = r {
                 self.settling = Some(s);

@@ -340,6 +340,18 @@ impl Tract {
         mirror.read_many(&dev, out)
     }
 
+    /// [`Self::read_many`] by the mirror's warm path ([`Mirror::read_many_warm`]), and whether the blocks came that way.
+    pub fn read_many_warm<A: BlockDev, B: BlockDev>(&self, mirror: &mut Mirror<A, B>, lbas: &[u64], out: &mut [Block]) -> Result<bool> {
+        let mut dev: Vec<u64> = Vec::with_capacity(lbas.len());
+        for &lba in lbas {
+            if lba >= self.len {
+                return Err(Error::Bounds(lba));
+            }
+            dev.push(self.base + lba);
+        }
+        mirror.read_many_warm(&dev, out)
+    }
+
     /// Plain read of a tract block (callers verify content at their own layer).
     pub fn read<A: BlockDev, B: BlockDev>(
         &self,
