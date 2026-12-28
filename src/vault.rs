@@ -822,7 +822,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
 
     /// Whether a put (a batch of puts too) goes now without waiting for the open's walk ([`Early`]): true while the walk is still to finish on a vault whose head says where its clean space is and which runs are held.
     /// An embedder pacing the walk between requests lets puts thru while this holds and steps the walk in its idle time; every other write finishes the walk first, as before.
-    /// A put that finds no room this way (the fence, a full tract) finishes the walk itself and goes on as it always did.
+    /// A put that finds no room this way (the fence, a full tract), or that comes when the spine's residence wants tending, finishes the walk itself and goes on as it always did.
     pub fn puts_early(&self) -> bool {
         self.early.is_some() && self.settling.is_some()
     }
@@ -835,6 +835,16 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         };
         // Nothing to walk (a genesis): settled at the first step, nothing to go early for.
         if self.settling.as_ref().is_none_or(|s| s.todo.is_empty()) {
+            return Ok(());
+        }
+        // The entry's runs joined, and held against the residences: the plow's stepping over held runs counts each block once (`Tract::runs_in`), so no two may share a block.
+        // WHY/PROOF: the runs are read off the block. An entry may list a run its own commit let go (`SpineEntry::held`), and where the generation after it reserved a residence inside that run and was then lost, the open falls back to this entry with the root still naming the residence: the two share blocks, an append meeting them would count those blocks twice, and its arithmetic would wrap or it would place more blocks than it was given. Nothing is begun then, and the walk rebuilds the runs from the index.
+        let held = held_joined(&held);
+        let residences = match &self.root {
+            Some(root) => held_of(root, head.gen, self.tract.base, self.tract.len)?,
+            None => Vec::new(),
+        };
+        if held.iter().any(|&(s, n)| residences.iter().any(|&(h, hn)| s < h + hn && h < s + n)) {
             return Ok(());
         }
         self.tract.reap = reap;
@@ -911,16 +921,18 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     }
 
     /// The walk is done on a vault whose puts went early: `live` is what the head found at the open had live, held here to the clean space those puts were let into, and then moved by each early commit's delta to what the head has live now.
+    /// The positions checked are those from the open's plow to the furthest an early put reached: every early append is a forward one, since appends are placed at the back of the clean stretch only while a clip is open (`Tract::back`), and every extent call finishes the walk first.
     /// A live block inside that clean space means the entry's reap was wrong. With no early append on such a block nothing is lost, and it is said as an event; with one, the block's content is gone and the open refuses, as it does for any block the index names and cannot read (`Vault::open_repairing` is the way on).
     fn early_end(&mut self, early: Early, live: &mut LiveSet) -> Result<()> {
         let len = self.tract.len;
         let derived = derive_reap(early.plow, len, live);
-        if derived < early.reap {
-            for p in early.plow..early.top {
-                if live.is_referenced(p % len) {
-                    return Err(Error::Corrupt(format!("a put before the open's walk was appended at tract position {} on a block the index names: the head's entry recorded a reap of {} where the index allows {derived}", p % len, early.reap)));
-                }
+        // Every position an early put reached, whatever the derived reap says: on a tract still in its first lap the derived reap is zero like the recorded one, and the comparison below alone would pass a live block ahead of the plow.
+        for p in early.plow..early.top {
+            if live.is_referenced(p % len) {
+                return Err(Error::Corrupt(format!("a put before the open's walk was appended at tract position {} on a block the index names: the head's entry recorded a reap of {} where the index allows {derived}", p % len, early.reap)));
             }
+        }
+        if derived < early.reap {
             self.ring.mirror().emit(crate::events::StorageEvent::EarlyReapShort { recorded: early.reap, derived });
         }
         for delta in early.deltas {
@@ -1263,8 +1275,8 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     }
 
     fn apply_batch_unmended(&mut self, items: &[(&[u8; 32], Option<&[u8]>)], now: i64) -> Result<()> {
-        // Puts alone, on a vault whose puts go before the walk ([`Early`]): tried so first.
-        if self.puts_early() && items.iter().all(|(_, value)| value.is_some()) {
+        // Puts alone, on a vault whose puts go before the walk ([`Early`]): tried so first, unless the spine's residence wants tending (`residence_quiet`), which the walk comes before.
+        if self.puts_early() && self.residence_quiet() && items.iter().all(|(_, value)| value.is_some()) {
             let r = self.apply_puts_early(items, now);
             if let Some(e) = &mut self.early {
                 // WHY max: the furthest any early put reached, this one's reach kept even where it is rolled back below.
@@ -1314,6 +1326,24 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         }
         self.maybe_reap(now)?;
         Ok(())
+    }
+
+    /// Whether the commits of a put now would leave the spine's residence as it is: always on the host profile; on the migrating profile while a residence is reserved ahead and the move is not yet due.
+    /// A reservation takes a run from clean space and a move erases one, and neither is done on the head's word alone (`tend_residence`), so a put that would bring either on finishes the walk first. Both are rare: one reservation and one move a residency, which is whole rotations of the ring.
+    /// A put's commit can write heartbeats before its own entry, FENCE_K + 3 at most (`commit_unmended`), so the move is taken as due that many generations early.
+    fn residence_quiet(&self) -> bool {
+        let Some(root) = &self.root else { return true };
+        if root.next.is_none() {
+            return false;
+        }
+        let head_gen = self.ring.head().map_or(0, |h| h.gen);
+        // WHY/PROOF: `since` and `residency` are fields of a root entry, sealed by an unkeyed hash, as in `tend_residence`: a head below `since` has served nothing here, and a residency whose slot count passes a u64 is never served; the plain arithmetic would wrap on either.
+        let ahead = head_gen.checked_add(FENCE_K + 5).and_then(|g| g.checked_sub(root.since));
+        match (ahead, root.residency.checked_mul(1u64 << root.ring_log2)) {
+            (Some(served), Some(stay)) => served < stay,
+            (None, _) => true,
+            (_, None) => true,
+        }
     }
 
     /// A batch of puts on a vault whose puts go before the walk: each one appended (one already the committed value is skipped, as ever), then one commit. No ladder: a refusal for want of room comes back as it is, nothing landed, and the caller finishes the walk and takes the ordinary way.
@@ -1623,6 +1653,11 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
                 Err(e) => return Err(e),
             }
         };
+        // How far this commit's appends reached, kept before the entry's write: that write is what puts the staged blocks on the devices, and one that fails after some of them landed takes the plow back to the head's (`restore_head`) with those blocks written.
+        if let Some(e) = &mut self.early {
+            // WHY max: the furthest any early put reached (`Early::top`).
+            e.top = e.top.max(self.tract.plow);
+        }
         // An early commit leaves the room the ordinary ladder will need (`Early::floor`): refused here, flushed and with no entry written, it is nothing on the devices that any generation names.
         if let Some(e) = &self.early {
             let clean = self.tract.clean_blocks();
@@ -1648,7 +1683,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         let delta = self.hamt.take_delta();
         let (applied, kept, live_now) = match &self.early {
             Some(e) => {
-                // Every block a put retires was live and counted: the count less the retired is never below zero on a sound vault, and one that is not is caught by the arithmetic's own panic in a checked build.
+                // Every block a put retires was live and counted, so on a sound head the count less the retired is never below zero. On a head whose own count was wrong this is wrong with it, and in a release build wraps: it is the entry's record and nothing in the engine decides from it, and the first commit after the walk records the live set's own count.
                 let n = e.live + delta.added.len() as u64 - delta.removed.len() as u64;
                 (None, Some(delta), n)
             }
@@ -1883,9 +1918,12 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             _ => false,
         };
         let floor = residence_floor(&self.tract, self.bounded());
+        // No run is reserved while puts go before the walk ([`Early`]): a reserved run is erased whole when its move comes, however much later, and the clean space it would be taken from is the head's word until the walk has checked it. The walk's end checks the positions early puts appended at and nothing else, so a run taken here would be outside that check. A residence already reserved (by a commit of a settled vault) is moved to as ever; the one after it is reserved by a later commit, and a move due with none reserved is put off, as the tract having no room puts it off.
+        let may_reserve = self.early.is_none();
         let reserved = match root.next {
             Some(x) => Some(x),
-            None => reserve_run(&self.tract, n, block_pages, floor).map(|s| base + s),
+            None if may_reserve => reserve_run(&self.tract, n, block_pages, floor).map(|s| base + s),
+            None => None,
         };
         if !due {
             if let (None, Some(x)) = (root.next, reserved) {
@@ -1910,7 +1948,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         }
         let from = self.ring.base();
         // The residence being left joins the held runs now, so the one reserved ahead cannot be taken from it; the one before it is released by the root entry below, and may be.
-        let next = reserve_run(&self.tract, n, block_pages, floor).map(|s| base + s);
+        let next = if may_reserve { reserve_run(&self.tract, n, block_pages, floor).map(|s| base + s) } else { None };
         self.ring.mirror().erase(to, n)?;
         root = RootEntry {
             gen: root.gen + 1,
