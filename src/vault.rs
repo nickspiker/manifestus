@@ -419,22 +419,41 @@ struct Settling {
 impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     /// Open an existing vault or genesis a fresh one, per the open ladder above. `default_tract_blocks` sizes genesis only — an existing vault's geometry comes from its head entry, never from arguments.
     pub fn open(mirror: Mirror<A, B>, ring_log2: u8, now: i64, policy: crate::DeletePolicy) -> Result<Self> {
-        Self::open_with(mirror, ring_log2, now, policy, false)
+        Self::open_with(mirror, ring_log2, now, policy, false, false)
+    }
+
+    /// [`Self::open`] for a WOVEN vault: one copy of the tract, with row and column parity in it ([`crate::parity`]), on a mirror of one device or two (the spine ring is written to each as ever).
+    /// A fresh device is made a woven vault; an existing woven vault is opened (as [`Self::open`] opens it too: the profile is the vault's, said by its spine entries); an existing mirrored vault is refused, since nothing here converts one.
+    /// A woven vault unlinks what it deletes and writes over it later: [`crate::DeletePolicy::ZeroIsErase`] is refused, a zeroed block being a write in place that its row's and its column's parity would not follow.
+    pub fn open_woven(mirror: Mirror<A, B>, ring_log2: u8, now: i64, policy: crate::DeletePolicy) -> Result<Self> {
+        Self::open_with(mirror, ring_log2, now, policy, false, true)
+    }
+
+    /// [`Self::open_woven`] returning before the walk, as [`Self::open_lazy`] does.
+    pub fn open_woven_lazy(mirror: Mirror<A, B>, ring_log2: u8, now: i64, policy: crate::DeletePolicy) -> Result<Self> {
+        Self::open_with(mirror, ring_log2, now, policy, true, true)
     }
 
     /// [`Self::open`] returning before the walk of the index that finds what is live: reads are served at once, and the walk is the caller's to step ([`Self::settle_step`]) between them — every write finishes it first, so writes behave exactly as after an eager open. Its refusals (a torn or reused block behind a committed pointer) arrive from the walk, not from here. Open cost becomes the head search, whatever the vault holds (2026-10-25: the walk read one leaf per entry, 1.3 s at eight thousand on a desktop SSD). The migrating profile's is [`Self::open_migrating_lazy`].
     pub fn open_lazy(mirror: Mirror<A, B>, ring_log2: u8, now: i64, policy: crate::DeletePolicy) -> Result<Self> {
-        Self::open_with(mirror, ring_log2, now, policy, true)
+        Self::open_with(mirror, ring_log2, now, policy, true, false)
     }
 
-    fn open_with(mut mirror: Mirror<A, B>, ring_log2: u8, now: i64, policy: crate::DeletePolicy, lazy: bool) -> Result<Self> {
+    fn open_with(mut mirror: Mirror<A, B>, ring_log2: u8, now: i64, policy: crate::DeletePolicy, lazy: bool, woven: bool) -> Result<Self> {
         // The host profile only: a vault of the migrating profile is opened with its root ring's geometry (`open_migrating`), which no device can be asked for. Met here, its root entries are no spine, nothing bootstraps, and the whole-file scan below finds its sealed blocks and refuses to format.
         match Ring::bootstrap_n(&mut mirror)? {
-            Some(r) if lazy => {
-                let ring = Ring::open(mirror, r)?;
-                Self::resume_unsettled(ring, 1u64 << r, None, policy)
+            Some(r) => {
+                let v = if lazy {
+                    let ring = Ring::open(mirror, r)?;
+                    Self::resume_unsettled(ring, 1u64 << r, None, policy)?
+                } else {
+                    Self::resume(mirror, r, policy)?
+                };
+                if woven && v.tract.weave.is_none() {
+                    return Err(Error::Corrupt("a mirrored vault: a woven open converts nothing".into()));
+                }
+                Ok(v)
             }
-            Some(r) => Self::resume(mirror, r, policy),
             None => {
                 // Nothing bootstrappable: trash-vs-real decided by the WHOLE file, both sides — a valid block is its own proof (2^-256 false positive).
                 let (a, b) = mirror.devices();
@@ -450,12 +469,12 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
                         "sealed blocks exist but no spine bootstraps: real vault needing recovery — refusing to format".into(),
                     ));
                 }
-                Self::genesis(mirror, ring_log2, now, policy)
+                Self::genesis(mirror, ring_log2, now, policy, woven)
             }
         }
     }
 
-    fn genesis(mut mirror: Mirror<A, B>, ring_log2: u8, now: i64, policy: crate::DeletePolicy) -> Result<Self> {
+    fn genesis(mut mirror: Mirror<A, B>, ring_log2: u8, now: i64, policy: crate::DeletePolicy, woven: bool) -> Result<Self> {
         let n = 1u64 << ring_log2;
         let total = mirror.block_count();
         if total <= n {
@@ -463,9 +482,18 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
                 "device too small: {total} blocks ≤ ring {n}"
             )));
         }
+        // A woven tract is whole spans (a position's row and column are its low bits), and at least four: the plow enters a span only when it is clean whole, so a tract of fewer has no room to turn in.
+        let tract_blocks = if woven { (total - n) & !(crate::parity::SPAN - 1) } else { total - n };
+        if woven {
+            if tract_blocks < 4 * crate::parity::SPAN {
+                return Err(Error::Corrupt(format!("device too small for a woven vault: {tract_blocks} tract blocks, fewer than four spans")));
+            }
+            if policy == crate::DeletePolicy::ZeroIsErase {
+                return Err(Error::Corrupt("a woven vault unlinks what it deletes: ZeroIsErase writes in place, which its parity would not follow".into()));
+            }
+        }
         zero_ring(&mut mirror, ring_log2)?;
         let mut ring = Ring::open(mirror, ring_log2)?;
-        let tract_blocks = total - n;
         let entry = SpineEntry {
             gen: 0,
             prev_hash: [0u8; 32],
@@ -479,6 +507,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             eagle_time: now,
             kernels: Kernels::default(),
             held: Some(Vec::new()),
+            woven,
         };
         ring.append(&entry)?;
         let tract = Tract {
@@ -490,6 +519,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             reserve_waived: false,
             held: Vec::new(),
             back: false,
+            weave: woven.then(crate::tract::Weave::default),
         };
         Ok(Self {
             ring,
@@ -598,7 +628,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             fence_limit: None,
             reserve_waived: false,
             held: alloc::vec![(0, n)],
-            back: false,
+            back: false, weave: None,
         };
         let bounded = mirror.max_blocks() != u64::MAX;
         let next = reserve_run(&tract, n, block_pages, residence_floor(&tract, bounded));
@@ -633,6 +663,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             eagle_time: now,
             kernels: Kernels::default(),
             held: Some(Vec::new()),
+            woven: false,
         };
         ring.append(&entry)?;
         Ok(Self {
@@ -767,7 +798,14 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             reserve_waived: false,
             held: Vec::new(),
             back: false,
+            weave: head.woven.then(crate::tract::Weave::default),
         };
+        if head.woven && policy == crate::DeletePolicy::ZeroIsErase {
+            return Err(Error::Corrupt("a woven vault unlinks what it deletes: ZeroIsErase writes in place, which its parity would not follow".into()));
+        }
+        if head.woven && root.is_some() {
+            return Err(Error::Corrupt("a woven vault of the migrating profile: its residences have no place in a woven tract yet".into()));
+        }
         // Migrating profile: the spine's residences are runs of this tract, held before anything is appended.
         if let Some(root) = &root {
             tract.held = held_of(root, head.gen, tract_base, head.tract_blocks)?;
@@ -1442,7 +1480,14 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         if new_tract_blocks <= old_len {
             return Ok(());
         }
+        // A woven tract stays whole spans: the asked length taken up to one, and what the devices grant taken down to one, which is full where that is no more than the tract has.
+        let woven = self.tract.weave.is_some();
+        let new_tract_blocks = if woven { new_tract_blocks.next_multiple_of(crate::parity::SPAN) } else { new_tract_blocks };
         let new_tract_blocks = self.grow_room(new_tract_blocks)?;
+        let new_tract_blocks = if woven { new_tract_blocks & !(crate::parity::SPAN - 1) } else { new_tract_blocks };
+        if new_tract_blocks <= old_len {
+            return Err(Error::TractFull);
+        }
         let need = self.tract.base + new_tract_blocks;
         // The devices told the old extent, so a device larger than its extent zeroes only the new blocks (`BlockDev::grow_from`).
         self.ring.mirror().grow_from(self.tract.base + old_len, need)?;
@@ -1653,6 +1698,11 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
                 Err(e) => return Err(e),
             }
         };
+        // A woven tract's commit ends in its parity: the block that makes the row at the plow XOR to zero up to it, staged after everything the commit appended and before the reach is taken (`Tract::close_woven`).
+        {
+            let Self { ring, tract, .. } = &mut *self;
+            tract.close_woven(ring.mirror());
+        }
         // How far this commit's appends reached, kept before the entry's write: that write is what puts the staged blocks on the devices, and one that fails after some of them landed takes the plow back to the head's (`restore_head`) with those blocks written.
         if let Some(e) = &mut self.early {
             // WHY max: the furthest any early put reached (`Early::top`).
@@ -1706,6 +1756,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             kernels,
             // The extents' runs held now: every run the index being committed names, and at most a run its commit lets go (the table follows the commit, `vault/extents.rs`).
             held: Some(held_joined(&self.ext_held)),
+            woven: self.tract.weave.is_some(),
         };
         if let Err(e) = self.ring.append(&entry) {
             // The entry did not land: the live set is the head's again, and the rest of the engine with it, whatever kind of error the device gave.
@@ -1776,7 +1827,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     /// The size and the furrow runs of the kernel stored under `hash`, off the index.
     fn kernel_runs(&mut self, hash: &[u8; 32], size_was: Option<u64>) -> Result<(u64, Vec<(u64, u64)>)> {
         match self.locate(&kernel_key(hash))? {
-            crate::hamt::Located::Furrows { size, furrows } if size_was.is_none() || size_was == Some(size) => Ok((size, crate::hamt::compress_runs(&furrows))),
+            crate::hamt::Located::Furrows { size, furrows } if size_was.is_none() || size_was == Some(size) => Ok((size, crate::hamt::compress_runs(&furrows, self.tract.weave.is_some()))),
             _ => Err(Error::Corrupt("no kernel is stored under this hash".into())),
         }
     }
@@ -2204,6 +2255,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             kernels: head.kernels.clone(),
             // And the head's held runs: the root is the head's, so the extents are.
             held: head.held.clone(),
+            woven: self.tract.weave.is_some(),
         };
         self.ring.append(&entry)?;
         self.refence()
@@ -2716,7 +2768,7 @@ fn replicate_into<S: BlockDev, D: BlockDev>(
             fence_limit: None,
             reserve_waived: false,
             held: Vec::new(),
-            back: false,
+            back: false, weave: None,
         };
         let mut hamt = Hamt::from_root(head.hamt_hash, head.hamt_lba);
         // The tree walk: the index's own blocks read, the values' furrows and extent runs by position, unread — the compare below reads every one of them on both sides anyway (2026-10-25: walk_live read every data block of the winner a block at a time first, and a diverged desktop vault took 42 s to open).
@@ -2838,7 +2890,7 @@ mod tests {
     const N: u64 = 1 << 4;
 
     fn tract(plow: u64, reap: u64) -> Tract {
-        Tract { base: 0, len: LEN, plow, reap, fence_limit: None, reserve_waived: false, held: Vec::new(), back: false }
+        Tract { base: 0, len: LEN, plow, reap, fence_limit: None, reserve_waived: false, held: Vec::new(), back: false, weave: None }
     }
 
     /// A residence is reserved at the first erase block edge at or after the plow.

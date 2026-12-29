@@ -391,7 +391,7 @@ impl Hamt {
                             if &k != key {
                                 return Ok(Located::Absent);
                             }
-                            let furrows = expand_runs(&runs, size, tract.len)?;
+                            let furrows = expand_runs(&runs, size, tract.len, tract.weave.is_some())?;
                             furrows_fit(size, furrows.len())?;
                             return Ok(Located::Furrows { size, furrows });
                         }
@@ -456,7 +456,8 @@ impl Hamt {
             let mut blocks: Vec<Block> = vec![ZERO_BLOCK; lbas.len()];
             tract.read_cached_many(mirror, &lbas, &mut blocks)?;
             let mut docs: Vec<Option<TractDoc>> = Vec::with_capacity(ptrs.len());
-            for (p, b) in ptrs.iter().zip(&blocks) {
+            for (p, b) in ptrs.iter().zip(blocks.iter_mut()) {
+                mended(mirror, tract, b, p.0, &p.1);
                 docs.push(doc_of(b, p.0, &p.1, tract.len)?);
             }
             for (i, hash, lba, depth) in at {
@@ -489,7 +490,7 @@ impl Hamt {
                     }
                     Some(TractDoc::Extent { key, size, runs }) => {
                         if key == &keys[i] {
-                            let furrows = expand_runs(runs, *size, tract.len)?;
+                            let furrows = expand_runs(runs, *size, tract.len, tract.weave.is_some())?;
                             furrows_fit(*size, furrows.len())?;
                             out[i] = Located::Furrows { size: *size, furrows };
                         }
@@ -599,7 +600,7 @@ impl Hamt {
             for (lba, h) in placed.iter().zip(hashes) {
                 self.delta.added.push((*lba, h));
             }
-            let runs = compress_runs(&placed);
+            let runs = compress_runs(&placed, tract.weave.is_some());
             let leaf = encode_extent(key, value.len() as u64, &runs)?;
             let lba = tract.append(mirror, live, core::slice::from_ref(&leaf))?[0];
             let hash = sealed_hp(&leaf).unwrap();
@@ -764,7 +765,7 @@ impl Hamt {
                         }
                     }
                     TractDoc::Extent { size, runs, .. } => {
-                        for pos in expand_runs(&runs, size, tract.len)? {
+                        for pos in expand_runs(&runs, size, tract.len, tract.weave.is_some())? {
                             tract.zero_delete(mirror, pos)?;
                         }
                     }
@@ -906,7 +907,7 @@ impl Hamt {
             }
             Some(TractDoc::Extent { size, runs, .. }) => {
                 let mut buf = ZERO_BLOCK;
-                for pos in expand_runs(&runs, size, tract.len)? {
+                for pos in expand_runs(&runs, size, tract.len, tract.weave.is_some())? {
                     tract.read(mirror, pos, &mut buf)?;
                     if let Some(h) = sealed_hp(&buf) {
                         self.delta.removed.push((pos, h));
@@ -1138,7 +1139,7 @@ impl Hamt {
             }
             TractDoc::Extent { size, runs, .. } => {
                 let mut buf = ZERO_BLOCK;
-                for pos in expand_runs(&runs, size, tract.len)? {
+                for pos in expand_runs(&runs, size, tract.len, tract.weave.is_some())? {
                     visited.reach(pos)?;
                     tract.read(mirror, pos, &mut buf)?;
                     if let Some(fh) = sealed_hp(&buf) {
@@ -1222,6 +1223,12 @@ impl Hamt {
             todo.extend(part);
             return Err(e);
         }
+        // On a woven tract a block of the step that is not the one its pointer names is made again from its span's parity before the step reads it (`mended`).
+        if tract.weave.is_some() {
+            for (item, b) in part.iter().zip(blocks.iter_mut()) {
+                mended(mirror, tract, b, item.0, &item.1);
+            }
+        }
         // A step that refuses leaves the walk exactly as it was before the step: the pointers back on the list, the step's finds and its marks taken back.
         // WHY: a refusal (a torn block, a block reached twice) is the open's refusal, and a caller may ask again (`Vault::settle` runs before every write). Until 2026-12-10 a refused step had already taken its pointers off the list, so the next call walked on without them and settled on a live set that lacked whatever lay under them: the vault then took writes, and the reap would have treated those values' blocks as dead.
         let marks = (todo.len(), out.len(), referenced.len(), stale.len(), visited.extents.len());
@@ -1264,7 +1271,7 @@ impl Hamt {
                         }
                     }
                     TractDoc::Extent { size, runs, .. } => {
-                        for pos in expand_runs(&runs, size, tract.len)? {
+                        for pos in expand_runs(&runs, size, tract.len, tract.weave.is_some())? {
                             visited.reach(pos)?;
                             referenced.push(pos);
                         }
@@ -1414,7 +1421,7 @@ impl Hamt {
             TractDoc::Direct { key, furrows, .. } => {
                 self.repair_check_furrows(mirror, tract, lba, hash, route, &key, &furrows, visited, out, dangling)?;
             }
-            TractDoc::Extent { key, size, runs } => match expand_runs(&runs, size, tract.len) {
+            TractDoc::Extent { key, size, runs } => match expand_runs(&runs, size, tract.len, tract.weave.is_some()) {
                 Ok(positions) => {
                     self.repair_check_furrows(mirror, tract, lba, hash, route, &key, &positions, visited, out, dangling)?;
                 }
@@ -1573,7 +1580,7 @@ impl Hamt {
                 Some(TractDoc::Extent { key: k, size, runs }) if k == key => {
                     group.sort_by_key(|&(_, idx)| idx);
                     // TODO(scale): expand_runs materializes one u64 per furrow (~24MB transiently for a 12GB value) — fine on hosts, wants a run-walking iterator for the no_std kernel profile.
-                    let mut positions = expand_runs(&runs, size, tract.len)?;
+                    let mut positions = expand_runs(&runs, size, tract.len, tract.weave.is_some())?;
                     // The group's furrows copied REAP_CHUNK at a time, each chunk appended (consecutive at the plow, as one append of them all would place them) and written out before the next is read: a window holds a lap's sixty-fourth, and one owner's furrows can fill it, so the whole group read into one vector and staged again by the append cost twice the window in memory (ferros's vault process, 2026-11-12: 32 MiB at a 1 GiB tract, past its 56 MiB heap at 2 GiB).
                     // Each chunk's position patch and liveness delta follow its copy; a refused later chunk leaves the earlier ones' verified copies unreferenced (the leaf below is not replaced), orphans a later window reaps.
                     let mut payload: Vec<Block> = Vec::with_capacity(group.len().min(REAP_CHUNK));
@@ -1607,7 +1614,7 @@ impl Hamt {
                         mirror.drain()?;
                     }
                     // Patch the moved positions into the run list, coalescing.
-                    let new_runs = compress_runs(&positions);
+                    let new_runs = compress_runs(&positions, tract.weave.is_some());
                     let new_leaf = encode_extent(&key, size, &new_runs)?;
                     let nl = tract.append(mirror, oracle, core::slice::from_ref(&new_leaf))?[0];
                     let nh = sealed_hp(&new_leaf).unwrap();
@@ -2158,7 +2165,8 @@ fn check_runs(runs: &[(u64, u64)], tract_len: u64) -> Result<u64> {
 
 /// The value's furrow position for every index, in order. Runs never wrap internally (appends split at the ring boundary), so expansion is plain arithmetic.
 /// The runs are checked against the tract and the leaf's own `size` BEFORE anything is allocated: the leaf's counts are untrusted, and the expected count is known from `size` up front.
-fn expand_runs(runs: &[(u64, u64)], size: u64, tract_len: u64) -> Result<Vec<u64>> {
+/// On a woven tract (`woven`) a run counts positions that hold content: it steps over each row's last position and each span's last row ([`woven_next`]), which an append of many blocks steps over too, so a large value is still a few runs and not one for every 15 blocks.
+fn expand_runs(runs: &[(u64, u64)], size: u64, tract_len: u64, woven: bool) -> Result<Vec<u64>> {
     let total = check_runs(runs, tract_len)?;
     let expect = size.div_ceil(furrow_capacity() as u64);
     if total != expect {
@@ -2168,21 +2176,54 @@ fn expand_runs(runs: &[(u64, u64)], size: u64, tract_len: u64) -> Result<Vec<u64
     }
     let mut out = Vec::with_capacity(total as usize);
     for &(s, c) in runs {
+        if !woven {
+            for j in 0..c {
+                out.push(s + j);
+            }
+            continue;
+        }
+        // WHY/PROOF: the start is a field of a leaf block; a run that starts on a position kept for parity names no content, and stepping from it would hand the reader parity blocks as furrows (refused by their seal, but as a damaged value and not as a damaged leaf).
+        if crate::parity::is_reserved(s) {
+            return Err(Error::Corrupt(format!("extent run starts at {s}, a position kept for parity")));
+        }
+        let mut pos = s;
         for j in 0..c {
-            out.push(s + j);
+            // WHY/PROOF: `check_runs` held the run to the tract as consecutive positions; stepping over the reserved ones reaches further, and a position past the tract would be read from another region of the device.
+            if pos >= tract_len {
+                return Err(Error::Corrupt(format!("extent run ({s}, {c}) reaches past the woven tract of {tract_len} blocks")));
+            }
+            out.push(pos);
+            if j + 1 < c {
+                pos = woven_next(pos);
+            }
         }
     }
     Ok(out)
 }
 
-/// Compress an in-order position list back to (start, count) runs.
-pub(crate) fn compress_runs(positions: &[u64]) -> Vec<(u64, u64)> {
+/// The content position after `pos` on a woven tract: the next one, past the row's last position and past the span's last row where those come next.
+fn woven_next(pos: u64) -> u64 {
+    use crate::parity::{column, row, span_start, ROW, SPAN, SPAN_ROWS};
+    let mut next = pos + 1;
+    if column(next) == ROW - 1 {
+        next += 1;
+    }
+    if row(next) == SPAN_ROWS - 1 {
+        next = span_start(next) + SPAN;
+    }
+    next
+}
+
+/// Compress an in-order position list back to (start, count) runs; on a woven tract a run goes on across the positions kept for parity ([`expand_runs`]).
+pub(crate) fn compress_runs(positions: &[u64], woven: bool) -> Vec<(u64, u64)> {
     let mut runs: Vec<(u64, u64)> = Vec::new();
+    let mut last = 0u64;
     for &p in positions {
         match runs.last_mut() {
-            Some((s, c)) if *s + *c == p => *c += 1,
+            Some((_, c)) if (if woven { woven_next(last) } else { last + 1 }) == p => *c += 1,
             _ => runs.push((p, 1)),
         }
+        last = p;
     }
     runs
 }
@@ -2256,7 +2297,19 @@ fn read_doc<A: BlockDev, B: BlockDev>(
 ) -> Result<Option<TractDoc>> {
     let mut buf = ZERO_BLOCK;
     tract.read_cached(mirror, lba, &mut buf)?;
+    mended(mirror, tract, &mut buf, lba, expected);
     doc_of(&buf, lba, expected, tract.len)
+}
+
+/// On a woven tract, a block read for the pointer `(lba, expected)` that is not the block the pointer names is made again from its span's parity and `buf` becomes it ([`Tract::mend`]); where the parity does not make it, and on a mirrored tract, `buf` is left as read and the caller's check refuses it as it always did.
+/// A zeroed block is such a block there: a woven vault unlinks what it deletes and zeroes nothing, so zeros under a pointer are a loss and not a delete.
+fn mended<A: BlockDev, B: BlockDev>(mirror: &mut Mirror<A, B>, tract: &Tract, buf: &mut Block, lba: u64, expected: &[u8; 32]) {
+    if tract.weave.is_none() || sealed_hp(buf).as_ref() == Some(expected) {
+        return;
+    }
+    if let Ok(made) = tract.mend(mirror, lba, |b| sealed_hp(b).as_ref() == Some(expected)) {
+        *buf = made;
+    }
 }
 
 /// A read block as the document a pointer `(lba, expected)` names: None when zeroed (fast-deleted), Corrupt when unsealed, Seal when sealed as something else.
@@ -2482,6 +2535,18 @@ fn read_furrows<A: BlockDev, B: BlockDev>(
             blocks.clear();
             blocks.resize(i - start, ZERO_BLOCK);
             tract.read_run(mirror, furrows[start], &mut blocks)?;
+            // On a woven tract a furrow that is not this value's block at this index is made again from its span's parity before the run is checked; one the parity does not make is left as read, and the check refuses the value as it always did.
+            if tract.weave.is_some() {
+                for (j, b) in blocks.iter_mut().enumerate() {
+                    let index = start + j;
+                    let is_it = |b: &Block| check_furrows(core::slice::from_ref(b), key, index, &mut Vec::new()).is_ok();
+                    if !is_it(b) {
+                        if let Ok(made) = tract.mend(mirror, furrows[index], is_it) {
+                            *b = made;
+                        }
+                    }
+                }
+            }
             check_furrows(&blocks, key, start, &mut out)?;
             start = i;
         }
@@ -2569,7 +2634,7 @@ mod tests {
 
     fn mem() -> (Mirror<MemDev, MemDev>, Tract) {
         let m = Mirror::from_parts(Some(MemDev(alloc::vec![ZERO_BLOCK; TRACT as usize])), None).unwrap();
-        (m, Tract { base: 0, len: TRACT, plow: TRACT, reap: 0, fence_limit: None, reserve_waived: false, held: Vec::new(), back: false })
+        (m, Tract { base: 0, len: TRACT, plow: TRACT, reap: 0, fence_limit: None, reserve_waived: false, held: Vec::new(), back: false, weave: None })
     }
 
     /// Writes a crafted block at tract position `lba` and returns its seal, the pointer an index would carry.
@@ -2587,11 +2652,11 @@ mod tests {
     fn crafted_extent_counts_are_refused_before_allocation() {
         let cap = furrow_capacity() as u64;
         let huge = 1u64 << 40;
-        assert!(corrupt(expand_runs(&[(0, huge)], huge * cap, TRACT)), "2^40 furrows in a 64-block tract");
-        assert!(corrupt(expand_runs(&[(TRACT - 4, 8)], 8 * cap, TRACT)), "a run reaching past the tract");
-        assert!(corrupt(expand_runs(&[(u64::MAX - 1, 4)], 4 * cap, TRACT)), "a start whose s + j wraps");
-        assert!(corrupt(expand_runs(&[(0, TRACT), (0, 1)], (TRACT + 1) * cap, TRACT)), "runs totalling more than the tract");
-        assert_eq!(expand_runs(&[(3, 2), (9, 1)], 3 * cap, TRACT).unwrap(), alloc::vec![3, 4, 9]);
+        assert!(corrupt(expand_runs(&[(0, huge)], huge * cap, TRACT, false)), "2^40 furrows in a 64-block tract");
+        assert!(corrupt(expand_runs(&[(TRACT - 4, 8)], 8 * cap, TRACT, false)), "a run reaching past the tract");
+        assert!(corrupt(expand_runs(&[(u64::MAX - 1, 4)], 4 * cap, TRACT, false)), "a start whose s + j wraps");
+        assert!(corrupt(expand_runs(&[(0, TRACT), (0, 1)], (TRACT + 1) * cap, TRACT, false)), "runs totalling more than the tract");
+        assert_eq!(expand_runs(&[(3, 2), (9, 1)], 3 * cap, TRACT, false).unwrap(), alloc::vec![3, 4, 9]);
 
         // Thru the engine: a sealed leaf claiming 2^40 furrows, the index root pointing at it.
         let (mut m, tract) = mem();
@@ -2656,7 +2721,7 @@ mod tests {
         assert!(corrupt(h.locate_many(&mut m, &tract, &[[7u8; 32]])));
         let mut t = Tract { plow: 0, ..tract };
         assert!(corrupt(h.delete(&mut m, &mut t, &[7u8; 32], crate::DeletePolicy::UnlinkOnly)));
-        assert!(corrupt(h.put(&mut m, &mut Tract { plow: 30, reap: 30, held: Vec::new(), ..t }, &crate::tract::NoLive, &[7u8; 32], b"v")));
+        assert!(corrupt(h.put(&mut m, &mut Tract { plow: 30, reap: 30, held: Vec::new(), weave: None, ..t }, &crate::tract::NoLive, &[7u8; 32], b"v")));
         assert_eq!(h.raw_get(&mut m, &t, &[7u8; 32]).unwrap().map(|(x, _)| x), Some(x));
         assert_eq!(h.raw_get(&mut m, &t, &[8u8; 32]).unwrap(), None);
         let mut keys = Vec::new();

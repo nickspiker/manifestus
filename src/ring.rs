@@ -19,6 +19,9 @@ pub const MAGIC: [u8; 4] = [0x52, 0xC3, 0x85, 0x3C];
 
 /// Spine schema identifier. A wire break publishes a new name — per-entry dialect, no superblock.
 pub const SCHEMA: &str = "manifestus.spine";
+/// The schema of a spine entry of a WOVEN vault: one copy of the tract with row and column parity in it ([`crate::parity`]).
+/// Another name and not a field, so that an engine from before the profile refuses the vault whole: it would append into the positions kept for parity and read a value's runs as consecutive positions, which they are not there.
+pub const SCHEMA_WOVEN: &str = "manifestus.spine.woven";
 
 /// Host + kernel-STEM ring exponent: N = 256.
 pub const HOST_RING_LOG2: u8 = 8;
@@ -53,6 +56,8 @@ pub struct SpineEntry {
     /// It may name more than the generation's own index does (a run whose leaf this commit removes, the blocks a seal gives back): a run held too long costs room and nothing else.
     /// None where the entry does not say: one written before the field existed, or one whose block had no room left for the list. An open that finds None walks the index before its first write, as every open did.
     pub held: Option<Vec<(u64, u64)>>,
+    /// Whether the vault is woven ([`SCHEMA_WOVEN`]): said by the entry's schema, and the same in every entry of a vault.
+    pub woven: bool,
 }
 
 /// Where one kernel lies, as a spine entry carries it: enough to read the kernel and check it with no index walk.
@@ -218,7 +223,7 @@ impl SpineEntry {
         };
 
         // Schema id first, standalone — then name:value pairs.
-        put(VsfType::d(vsf::Ascii::lit(SCHEMA)).flatten(), &mut cursor);
+        put(VsfType::d(vsf::Ascii::lit(if self.woven { SCHEMA_WOVEN } else { SCHEMA })).flatten(), &mut cursor);
         let pairs: Vec<(&str, VsfType)> = vec![
             ("gen", VsfType::u(self.gen as usize, false)),
             ("prev", VsfType::hp(self.prev_hash.to_vec())),
@@ -299,7 +304,8 @@ impl SpineEntry {
         let VsfType::d(schema) = parse(block, &mut ptr).map_err(decode_err)? else {
             return Err(Error::Corrupt("expected schema id".into()));
         };
-        if schema != SCHEMA {
+        let woven = schema == SCHEMA_WOVEN;
+        if !woven && schema != SCHEMA {
             return Err(Error::Corrupt(format!("foreign schema: {schema}")));
         }
 
@@ -378,6 +384,7 @@ impl SpineEntry {
         };
         let entry = Self {
             held,
+            woven,
             kernels: Kernels { active, proven, before },
             gen: gen.ok_or_else(|| Error::Corrupt("missing gen".into()))?,
             prev_hash: prev.ok_or_else(|| Error::Corrupt("missing prev".into()))?,
@@ -393,6 +400,10 @@ impl SpineEntry {
         // WHY/PROOF: the geometry fields are read off the block and its seal is an unkeyed hash, so a crafted entry passes classification; a tract of zero blocks divides by zero in `plow % len` (derive_reap, Tract::position) at open.
         if entry.tract_blocks == 0 {
             return Err(Error::Corrupt("tract of zero blocks".into()));
+        }
+        // WHY/PROOF: a woven tract is whole spans, since a position's row and column are its low bits; a length read off the block that is not would put the grid's last span past the tract's end, and the plow's step over that span's last row would wrap into the first.
+        if entry.woven && entry.tract_blocks % crate::parity::SPAN != 0 {
+            return Err(Error::Corrupt(format!("a woven tract of {} blocks is not whole spans", entry.tract_blocks)));
         }
         // WHY/PROOF: the cursors obey reap ≤ plow ≤ reap + len in every committed generation (append refuses past clean space, the grow realigns to old_len ≤ new_len, the derived reap is at most the plow and at least plow − len); `clean_blocks` subtracts by that invariant and would wrap on an entry that breaks it.
         if let Some(reap) = entry.reap {
@@ -1120,6 +1131,7 @@ mod tests {
             eagle_time: 1,
             kernels: Kernels::default(),
             held: None,
+            woven: false,
         }
     }
 

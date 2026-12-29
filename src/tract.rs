@@ -85,6 +85,22 @@ pub struct Tract {
     /// Whether appends are placed at the back of the clean stretch, not at the plow (ferros docs/ONE-VAULT.md "Clips in the tract: the two-ended write"; the owner, 2026-12-27).
     /// Set while a clip is open: the clip grows forward from the plow as a held run, and every other append lands just below the stretch's top ([`Self::append_back`]), so the two meet only when the tract is full.
     pub back: bool,
+    /// The parities at the plow, on a WOVEN vault ([`crate::parity`]: one copy of the tract with row and column parity in it); None on a mirrored one, where everything below is what it was.
+    pub weave: Option<Weave>,
+}
+
+/// A woven tract's writer state: the weaver, and the plow it stands at.
+/// The plow is set from outside the tract (an open, a commit taken back, a grow), and a weaver that is not at the plow is made again from the media before the next append ([`Tract::append_with`]).
+pub struct Weave {
+    weaver: crate::parity::Weaver,
+    /// The monotone plow the weaver's state is of; `u64::MAX` before the first append.
+    at: u64,
+}
+
+impl Default for Weave {
+    fn default() -> Self {
+        Self { weaver: crate::parity::Weaver::new(), at: u64::MAX }
+    }
 }
 
 impl Tract {
@@ -130,7 +146,7 @@ impl Tract {
     pub fn fence_room(&self) -> Option<u64> {
         // WHY saturating_sub: a plow at or past the limit has no room, and the answer is then zero.
         // PROOF: the limit is the least `reap + len` of the last K generations and a grow or a rebuild can leave it behind the plow (`append_with` refuses appends there with TractFull by the same comparison); a plain subtraction would wrap to a huge room and let an append overwrite blocks the rollback targets still name.
-        self.fence_limit.map(|l| {
+        self.fence().map(|l| {
             let gross = l.saturating_sub(self.plow);
             gross - self.held_in(self.plow, gross)
         })
@@ -146,7 +162,9 @@ impl Tract {
 
     /// Blocks of clean space (no live content, appendable modulo the fence): the stretch from the plow round to the reap, less the held blocks in it, which no append takes.
     pub fn clean_blocks(&self) -> u64 {
-        let gross = self.len - (self.plow - self.reap);
+        // WHY saturating_sub: on a mirrored tract the edge is `reap + len`, at or past the plow by the cursors' order, and nothing saturates. On a woven one the edge is cut down to a span's start, and a plow inside the span the reap's edge lies in is past it.
+        // PROOF: a woven plow enters only a span that is clean whole, so it is never past the cut edge on a vault this engine wrote; the cursors are read off a spine entry, and a plain subtraction on a crafted pair would wrap to a tract of clean space and let appends onto live blocks.
+        let gross = self.edge().saturating_sub(self.plow);
         gross - self.held_in(self.plow, gross)
     }
 
@@ -175,6 +193,9 @@ impl Tract {
         n: u64,
         mut make: impl FnMut(u64) -> Block,
     ) -> Result<Vec<u64>> {
+        if self.weave.is_some() {
+            return self.append_woven(mirror, live, n, make);
+        }
         if self.back {
             return self.append_back(mirror, live, n, make);
         }
@@ -224,12 +245,163 @@ impl Tract {
         Ok(placed)
     }
 
+    /// [`Self::append_with`] on a woven tract: the `n` blocks go at the plow in order, stepping over the positions kept for parity ([`crate::parity::is_reserved`]), and the parities that come due go with them.
+    /// A row's parity is staged when content reaches the row's 15th position, and a span's last row when the plow steps over it; the commit's own parity is [`Self::close_woven`]'s.
+    /// One position past the append is kept for that parity where the row is left open, so a commit's close never lacks its place.
+    /// Refused with nothing staged, as the mirrored append is: `TractFull`, `Fenced`, and `Corrupt` for a held run or a back append, which a woven tract does not have yet.
+    fn append_woven<A: BlockDev, B: BlockDev>(&mut self, mirror: &mut Mirror<A, B>, live: &dyn Liveness, n: u64, mut make: impl FnMut(u64) -> Block) -> Result<Vec<u64>> {
+        use crate::parity::{column, is_reserved, row, span_start, ROW, SPAN, SPAN_ROWS};
+        if self.back || !self.held.is_empty() {
+            return Err(Error::Corrupt("a woven tract holds no residence, extent or clip yet".into()));
+        }
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        // Where each block goes, and where the plow steps over a span's last row (`None`): nothing staged until every check has passed.
+        let mut steps: Vec<Option<u64>> = Vec::with_capacity(n as usize + 1);
+        let mut placed: Vec<u64> = Vec::with_capacity(n as usize);
+        let mut cur = self.plow;
+        let room = self.clean_blocks();
+        while (placed.len() as u64) < n {
+            // WHY: the walk ends when the clean space does. PROOF: without it a walk for more blocks than are clean would go on round the tract and place them on live content, which the room check after the loop would then refuse only after the lap guard had let it thru on a live set still filling.
+            if cur - self.plow >= room {
+                return Err(Error::TractFull);
+            }
+            let pos = cur % self.len;
+            if row(pos) == SPAN_ROWS - 1 {
+                steps.push(None);
+                cur += SPAN - (pos - span_start(pos));
+                continue;
+            }
+            if column(pos) == ROW - 1 {
+                cur += 1;
+                continue;
+            }
+            if live.is_referenced(pos) {
+                mirror.emit(crate::events::StorageEvent::LiveLapAverted { lba: pos });
+                return Err(Error::TractFull);
+            }
+            steps.push(Some(pos));
+            placed.push(pos);
+            cur += 1;
+        }
+        // The position after the last block: the row's parity where the block filled the row to its 15th position, else the place kept for the commit's.
+        debug_assert!(!is_reserved(placed[placed.len() - 1]));
+        let reach = cur + 1 - self.plow;
+        if reach > room {
+            return Err(Error::TractFull);
+        }
+        if let Some(limit) = self.fence() {
+            if self.plow + reach > limit {
+                return Err(Error::Fenced(self.plow));
+            }
+        }
+        let (base, len, plow) = (self.base, self.len, self.plow);
+        let weave = self.weave.as_mut().expect("append_woven on a mirrored tract");
+        // A weaver not at the plow (the first append since an open, a commit taken back, a grow) is made again from what the span holds below the plow.
+        if weave.at != plow {
+            weave.weaver = crate::parity::Weaver::new();
+            let at = plow % len;
+            if !weave.weaver.ready_at(at) {
+                weave.weaver.prime(at, |p, b| mirror.read(base + p, b))?;
+            }
+            weave.at = plow;
+        }
+        mirror.reserve_staged(n as usize + (n as usize >> 3) + 1);
+        let mut i = 0u64;
+        for step in steps {
+            match step {
+                Some(pos) => {
+                    let b = make(i);
+                    i += 1;
+                    mirror.stage_one(base + pos, &b);
+                    if let Some((at, parity)) = weave.weaver.wrote(pos, &b) {
+                        mirror.stage_one(base + at, &parity);
+                    }
+                }
+                None => {
+                    for (at, parity) in weave.weaver.seal() {
+                        mirror.stage_one(base + at, &parity);
+                    }
+                }
+            }
+        }
+        // Past the row's parity where the last block filled the row; at the place kept for the commit's parity otherwise.
+        let filled = column(placed[placed.len() - 1]) == ROW - 2;
+        self.plow = if filled { cur + 1 } else { cur };
+        self.weave.as_mut().expect("checked above").at = self.plow;
+        Ok(placed)
+    }
+
+    /// A commit's end on a woven tract: the parity of what the commit put into the row at the plow, staged at the plow, which moves one on. Nothing on a mirrored tract, and nothing where the row holds nothing since its last parity.
+    /// Its place was kept by the append ([`Self::append_woven`]), so it is neither refused nor checked here.
+    pub fn close_woven<A: BlockDev, B: BlockDev>(&mut self, mirror: &mut Mirror<A, B>) {
+        let (base, len, plow) = (self.base, self.len, self.plow);
+        let Some(weave) = self.weave.as_mut() else { return };
+        if weave.at != plow {
+            return;
+        }
+        if let Some((at, parity)) = weave.weaver.close(plow % len) {
+            mirror.stage_one(base + at, &parity);
+            self.plow = plow + 1;
+            weave.at = self.plow;
+        }
+    }
+
+    /// The block at tract position `lba` made again from its span's parity, for a reader whose copy failed its check; `holds` is that check (the block's hash against the one its parent names, or a furrow's seal, owner and index).
+    /// The made block is written back to its position, verified, so the next read finds it; where that write fails the block is still the answer and the event says so ([`crate::events::StorageEvent::Mended`]).
+    /// `Err(Corrupt)` on a mirrored tract, which has no parity, and where the parity does not make the block again.
+    pub fn mend<A: BlockDev, B: BlockDev>(&self, mirror: &mut Mirror<A, B>, lba: u64, holds: impl Fn(&Block) -> bool) -> Result<Block> {
+        if self.weave.is_none() {
+            return Err(Error::Corrupt("a mirrored tract has no parity to mend from".into()));
+        }
+        if lba >= self.len {
+            return Err(Error::Bounds(lba));
+        }
+        let (base, len) = (self.base, self.len);
+        let made = crate::parity::mend(
+            lba,
+            |p, b| {
+                // WHY/PROOF: a row and a column of a position inside the tract lie inside it, the tract being whole spans (held at every open); the check is for a tract a crafted entry gave another length, where a line would read into another region of the device.
+                if p >= len {
+                    return Err(Error::Bounds(p));
+                }
+                mirror.read(base + p, b)
+            },
+            holds,
+        );
+        match made {
+            Ok((block, _)) => {
+                let written = mirror.write_verified(base + lba, &block).is_ok();
+                mirror.emit(crate::events::StorageEvent::Mended { lba, written });
+                Ok(block)
+            }
+            Err(e) => {
+                mirror.emit(crate::events::StorageEvent::MendRefused { lba });
+                Err(e)
+            }
+        }
+    }
+
     /// The top of the stretch an append may take, as a monotone cursor: the reap's edge, or the fence limit where that is lower (the blocks between them are clean, and the last K generations still name them).
     pub fn top(&self) -> u64 {
-        let edge = self.reap + self.len;
+        let edge = self.edge();
         // WHY the min: an append must stay under two limits at once, the clean space's end and the fence, and the lower one binds.
         // PROOF: taking the reap's edge alone would place a back append on blocks a rollback target still names, and a rollback to it would read the newer value's bytes as its own.
-        self.fence_limit.map_or(edge, |l| l.min(edge))
+        self.fence().map_or(edge, |l| l.min(edge))
+    }
+
+    /// The end of the clean stretch, as a monotone cursor: the reap's edge, `reap + len`.
+    /// On a woven tract, that edge cut down to the start of the span it lies in: the plow enters a span only when the whole of it is clean, since a row's parity is the XOR of the row from its first position and a span's last row the XOR of every row above it, and a block of an earlier pass still live in either would lose the parity that covers it (the dead block rule: nothing in a span is written over while anything in it lives).
+    pub fn edge(&self) -> u64 {
+        let edge = self.reap + self.len;
+        if self.weave.is_some() { edge & !(crate::parity::SPAN - 1) } else { edge }
+    }
+
+    /// The fence limit an append stays under; on a woven tract cut down to a span's start, as the edge is and for the same reason.
+    pub fn fence(&self) -> Option<u64> {
+        let woven = self.weave.is_some();
+        self.fence_limit.map(|l| if woven { l & !(crate::parity::SPAN - 1) } else { l })
     }
 
     /// [`Self::append_with`] while [`Self::back`] is set: the `n` blocks go just below [`Self::top`], in rising order, and the reap's cursor steps back to them.

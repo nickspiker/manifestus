@@ -27,6 +27,10 @@ pub enum StorageEvent {
     MigrationPutOff { generation: u64 },
     /// An open that let writes go before its walk (`Vault::puts_early`) found, the walk done, a live block inside the clean space the head's entry recorded: the recorded reap was past what the index allows. Nothing had been appended there (an append onto a live block is an error, never an event), and the reap the walk derived is the one in use from here. (the entry's reap, the derived one)
     EarlyReapShort { recorded: u64, derived: u64 },
+    /// A block of a woven tract failed its reader's check and was made again from its span's parity ([`crate::parity::mend`]); `written` says whether it was then written back to its position, or served to the read alone because that write failed. (tract position)
+    Mended { lba: u64, written: bool },
+    /// A block of a woven tract failed its reader's check and its span's parity did not make it again: the read is refused as a mirrored vault's is. (tract position)
+    MendRefused { lba: u64 },
 }
 
 /// The injected sink. Implementations must be cheap and non-blocking from the engine's point of view — buffering and durability are the embedder's problem, not the engine's.
