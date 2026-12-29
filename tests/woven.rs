@@ -572,3 +572,56 @@ fn a_woven_tract_holds_an_extent_as_whole_spans() {
         assert_eq!((pass.clean, pass.mended, pass.unplaced.len()), (spans - 1, 0, 0), "two={two}: {pass:?}");
     }
 }
+
+/// An embedder whose new vaults are woven: a fresh pair of devices becomes a woven vault alternating over the two, and a mirrored vault already there opens as the mirror it is.
+#[test]
+fn a_new_vault_is_woven_and_an_old_one_stays_what_it_is() {
+    let power = Power::on();
+    let (a, b) = (MemDev::fixed(RING + 4 * SPAN, &power), MemDev::fixed(RING + 4 * SPAN, &power));
+    {
+        let mut v: V = Vault::open_lazy_new_woven(Mirror::new(a.clone(), b.clone()), HOST_RING_LOG2, 1_000, DeletePolicy::UnlinkOnly).unwrap();
+        assert_eq!(v.tract_blocks(), 8 * SPAN);
+        v.put_batch(&[(&key(1), val(1, 0, 9_000).as_slice())], 1_001).unwrap();
+    }
+    let mut v: V = Vault::open_lazy_new_woven(Mirror::new(a.clone(), b.clone()), HOST_RING_LOG2, 2_000, DeletePolicy::UnlinkOnly).unwrap();
+    assert_eq!(v.tract_blocks(), 8 * SPAN);
+    assert_eq!(v.get(&key(1)).unwrap(), Some(val(1, 0, 9_000)));
+    let (c, d) = (MemDev::fixed(RING + 4 * SPAN, &power), MemDev::fixed(RING + 4 * SPAN, &power));
+    {
+        let mut v: V = Vault::open(Mirror::new(c.clone(), d.clone()), HOST_RING_LOG2, 1_000, DeletePolicy::UnlinkOnly).unwrap();
+        v.put_batch(&[(&key(2), val(2, 0, 9_000).as_slice())], 1_001).unwrap();
+    }
+    let mut v: V = Vault::open_lazy_new_woven(Mirror::new(c.clone(), d.clone()), HOST_RING_LOG2, 2_000, DeletePolicy::UnlinkOnly).unwrap();
+    assert_eq!(v.tract_blocks(), 4 * SPAN, "a mirror still");
+    assert_eq!(v.get(&key(2)).unwrap(), Some(val(2, 0, 9_000)));
+    v.put_batch(&[(&key(3), val(3, 0, 90).as_slice())], 2_001).unwrap();
+    assert!((0..RING + 4 * SPAN).all(|l| c.peek(l) == d.peek(l)), "both copies alike");
+}
+
+/// A woven vault over two devices that can grow takes more than it began with: the tract grows by whole spans, each device by half of them, and everything reads back after a reopen with its parity held.
+#[test]
+fn a_woven_vault_over_two_devices_grows() {
+    let power = Power::on();
+    let (a, b) = (MemDev::new(RING + 2 * SPAN, &power), MemDev::new(RING + 2 * SPAN, &power));
+    let mut v: V = Vault::open_lazy_new_woven(Mirror::new(a.clone(), b.clone()), HOST_RING_LOG2, 1_000, DeletePolicy::UnlinkOnly).unwrap();
+    let began = v.tract_blocks();
+    assert_eq!(began, 4 * SPAN);
+    let mut want: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    for i in 0..60u64 {
+        let value = val(i, 0, 200_000);
+        v.put_batch(&[(&key(i), value.as_slice())], 2_000 + i as i64).unwrap();
+        want.insert(i, value);
+    }
+    let grown = v.tract_blocks();
+    assert!(grown > began && grown % SPAN == 0, "grown to {grown}");
+    reads_back(&mut v, &want);
+    agrees(&mut v);
+    let plow = plow_of(&v);
+    drop(v);
+    let at = |pos: u64| if pos & 1 == 0 { a.peek(RING + (pos >> 1)) } else { b.peek(RING + (pos >> 1)) };
+    parity_holds_at(&at, grown / SPAN, plow, false);
+    let mut v: V = Vault::open_lazy_new_woven(Mirror::new(a.clone(), b.clone()), HOST_RING_LOG2, 9_000, DeletePolicy::UnlinkOnly).unwrap();
+    assert_eq!(v.tract_blocks(), grown);
+    reads_back(&mut v, &want);
+    agrees(&mut v);
+}

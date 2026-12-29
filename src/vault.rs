@@ -419,27 +419,33 @@ struct Settling {
 impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     /// Open an existing vault or genesis a fresh one, per the open ladder above. `default_tract_blocks` sizes genesis only — an existing vault's geometry comes from its head entry, never from arguments.
     pub fn open(mirror: Mirror<A, B>, ring_log2: u8, now: i64, policy: crate::DeletePolicy) -> Result<Self> {
-        Self::open_with(mirror, ring_log2, now, policy, false, false)
+        Self::open_with(mirror, ring_log2, now, policy, false, false, false)
     }
 
     /// [`Self::open`] for a WOVEN vault: one copy of the tract, with row and column parity in it ([`crate::parity`]), on a mirror of one device or two (the spine ring is written to each as ever).
     /// A fresh device is made a woven vault; an existing woven vault is opened (as [`Self::open`] opens it too: the profile is the vault's, said by its spine entries); an existing mirrored vault is refused, since nothing here converts one.
     /// A woven vault unlinks what it deletes and writes over it later: [`crate::DeletePolicy::ZeroIsErase`] is refused, a zeroed block being a write in place that its row's and its column's parity would not follow.
     pub fn open_woven(mirror: Mirror<A, B>, ring_log2: u8, now: i64, policy: crate::DeletePolicy) -> Result<Self> {
-        Self::open_with(mirror, ring_log2, now, policy, false, true)
+        Self::open_with(mirror, ring_log2, now, policy, false, true, true)
     }
 
     /// [`Self::open_woven`] returning before the walk, as [`Self::open_lazy`] does.
     pub fn open_woven_lazy(mirror: Mirror<A, B>, ring_log2: u8, now: i64, policy: crate::DeletePolicy) -> Result<Self> {
-        Self::open_with(mirror, ring_log2, now, policy, true, true)
+        Self::open_with(mirror, ring_log2, now, policy, true, true, true)
+    }
+
+    /// [`Self::open_lazy`] where a fresh device is made a WOVEN vault: a vault already there is opened as what it is, mirrored or woven, and nothing is converted.
+    /// For an embedder whose new vaults are woven while the ones it already has stay as they are until they are made afresh (ferros's vault process; the owner, 2026-12-28: a device converts by a reset and a restore).
+    pub fn open_lazy_new_woven(mirror: Mirror<A, B>, ring_log2: u8, now: i64, policy: crate::DeletePolicy) -> Result<Self> {
+        Self::open_with(mirror, ring_log2, now, policy, true, true, false)
     }
 
     /// [`Self::open`] returning before the walk of the index that finds what is live: reads are served at once, and the walk is the caller's to step ([`Self::settle_step`]) between them — every write finishes it first, so writes behave exactly as after an eager open. Its refusals (a torn or reused block behind a committed pointer) arrive from the walk, not from here. Open cost becomes the head search, whatever the vault holds (2026-10-25: the walk read one leaf per entry, 1.3 s at eight thousand on a desktop SSD). The migrating profile's is [`Self::open_migrating_lazy`].
     pub fn open_lazy(mirror: Mirror<A, B>, ring_log2: u8, now: i64, policy: crate::DeletePolicy) -> Result<Self> {
-        Self::open_with(mirror, ring_log2, now, policy, true, false)
+        Self::open_with(mirror, ring_log2, now, policy, true, false, false)
     }
 
-    fn open_with(mut mirror: Mirror<A, B>, ring_log2: u8, now: i64, policy: crate::DeletePolicy, lazy: bool, woven: bool) -> Result<Self> {
+    fn open_with(mut mirror: Mirror<A, B>, ring_log2: u8, now: i64, policy: crate::DeletePolicy, lazy: bool, woven: bool, woven_only: bool) -> Result<Self> {
         // The host profile only: a vault of the migrating profile is opened with its root ring's geometry (`open_migrating`), which no device can be asked for. Met here, its root entries are no spine, nothing bootstraps, and the whole-file scan below finds its sealed blocks and refuses to format.
         match Ring::bootstrap_n(&mut mirror)? {
             Some(r) => {
@@ -449,7 +455,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
                 } else {
                     Self::resume(mirror, r, policy)?
                 };
-                if woven && v.tract.weave.is_none() {
+                if woven_only && v.tract.weave.is_none() {
                     return Err(Error::Corrupt("a mirrored vault: a woven open converts nothing".into()));
                 }
                 Ok(v)
