@@ -898,7 +898,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
     }
 
     /// The layout a spine entry of this vault says ([`SpineEntry::woven`]): 0 mirrored, 1 woven on one device, 2 woven and alternating over two.
-    fn woven_layout(&self) -> u8 {
+    pub fn woven_layout(&self) -> u8 {
         match (self.tract.weave.is_some(), self.ring.mirror_ref().alternating()) {
             (false, _) => 0,
             (true, false) => 1,
