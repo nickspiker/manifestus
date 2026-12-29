@@ -297,16 +297,21 @@ impl Tract {
             }
         }
         let (base, len, plow) = (self.base, self.len, self.plow);
-        let weave = self.weave.as_mut().expect("append_woven on a mirrored tract");
         // A weaver not at the plow (the first append since an open, a commit taken back, a grow) is made again from what the span holds below the plow.
-        if weave.at != plow {
-            weave.weaver = crate::parity::Weaver::new();
+        if self.weave.as_ref().expect("append_woven on a mirrored tract").at != plow {
             let at = plow % len;
-            if !weave.weaver.ready_at(at) {
-                weave.weaver.prime(at, |p, b| mirror.read(base + p, b))?;
+            // The first write since an open is also where the blocks written last before the stop are checked (the owner, 2026-12-28: scrub upon an unclean stop; the engine has no clean stop to tell one from, so every open's first write does it).
+            // A cut of power can spoil blocks written just before it, which were verified when written and are read by nobody until their values are asked for: the span the plow left last is checked whole against its parity, and the plow's own rows as the weaver reads them.
+            let behind = (crate::parity::span_start(at) + len - crate::parity::SPAN) % len;
+            let _ = self.scrub_span(mirror, behind);
+            let weave = self.weave.as_mut().expect("append_woven on a mirrored tract");
+            weave.weaver = crate::parity::Weaver::new();
+            if !weave.weaver.ready_at(at) && !weave.weaver.prime(at, |p, b| mirror.read(base + p, b))? {
+                mirror.emit(crate::events::StorageEvent::Scrubbed { span: crate::parity::span_start(at), written: 0, placed: false });
             }
             weave.at = plow;
         }
+        let weave = self.weave.as_mut().expect("append_woven on a mirrored tract");
         mirror.reserve_staged(n as usize + (n as usize >> 3) + 1);
         let mut i = 0u64;
         for step in steps {

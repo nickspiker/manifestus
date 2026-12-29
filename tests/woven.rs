@@ -384,3 +384,62 @@ fn a_scrub_finds_what_no_read_finds() {
     let found = opened(&dev).scrub().unwrap();
     assert_eq!((found.clean, found.mended, found.unplaced.len()), (left, 0, 0));
 }
+
+/// The first write since an open checks what was written last before the stop: a block lost in the span the plow left last is written back before anything is appended, and one lost below the plow in its own span, where no column parity is yet, is said.
+#[test]
+fn the_first_write_checks_what_was_written_last() {
+    use manifestus::{EventSink, StorageEvent};
+    use std::sync::{Arc, Mutex};
+    struct Sink(Arc<Mutex<Vec<StorageEvent>>>);
+    impl EventSink for Sink {
+        fn emit(&mut self, e: StorageEvent) {
+            self.0.lock().unwrap().push(e);
+        }
+    }
+    let spans = 16;
+    let dev = MemDev::fixed(RING + spans * SPAN, &Power::on());
+    let plow = {
+        let mut v = open(&dev, 1_000);
+        for turn in 0..40u64 {
+            v.put_batch(&[(&key(turn), val(turn, 0, 50_000).as_slice())], 2_000 + turn as i64).unwrap();
+        }
+        plow_of(&v)
+    };
+    let at = plow / SPAN * SPAN;
+    assert!(at >= SPAN && plow - at > 2 * ROW, "the plow is past a span's start and two rows into the next: {plow}");
+    let good = dev.rebooted();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let opened = |dev: &MemDev| -> V {
+        let m = Mirror::from_parts(Some(dev.clone()), None::<MemDev>).unwrap().with_events(Box::new(Sink(events.clone())));
+        Vault::open_woven_lazy(m, HOST_RING_LOG2, 3_000, DeletePolicy::UnlinkOnly).unwrap()
+    };
+    let scrubbed = |events: &Arc<Mutex<Vec<StorageEvent>>>| -> Vec<(u64, u64, bool)> {
+        events.lock().unwrap().drain(..).filter_map(|e| match e {
+            StorageEvent::Scrubbed { span, written, placed } => Some((span, written, placed)),
+            _ => None,
+        }).collect()
+    };
+    let noise = [0x77u8; manifestus::BLOCK];
+    // The span behind the plow's, at its last parity row: read by nobody.
+    let lost = at - 3;
+    let dev = good.rebooted();
+    dev.poke(RING + lost, &noise);
+    let mut v = opened(&dev);
+    assert!(scrubbed(&events).is_empty(), "an open alone writes nothing");
+    v.put_batch(&[(&key(9_000), val(9_000, 0, 90).as_slice())], 4_000).unwrap();
+    assert_eq!(scrubbed(&events), vec![(at - SPAN, 1, true)]);
+    assert!(dev.peek(RING + lost) == good.peek(RING + lost), "written back as it was");
+    drop(v);
+    // The plow's own span, a row below the plow: said, and left for its read to mend from its row.
+    let dev = good.rebooted();
+    dev.poke(RING + at + ROW + 2, &noise);
+    let mut v = opened(&dev);
+    v.put_batch(&[(&key(9_000), val(9_000, 0, 90).as_slice())], 4_000).unwrap();
+    assert_eq!(scrubbed(&events), vec![(at, 0, false)]);
+    drop(v);
+    // Nothing lost: nothing said.
+    let dev = good.rebooted();
+    let mut v = opened(&dev);
+    v.put_batch(&[(&key(9_000), val(9_000, 0, 90).as_slice())], 4_000).unwrap();
+    assert!(scrubbed(&events).is_empty());
+}

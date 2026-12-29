@@ -19,9 +19,6 @@ pub const MAGIC: [u8; 4] = [0x52, 0xC3, 0x85, 0x3C];
 
 /// Spine schema identifier. A wire break publishes a new name — per-entry dialect, no superblock.
 pub const SCHEMA: &str = "manifestus.spine";
-/// The schema of a spine entry of a WOVEN vault: one copy of the tract with row and column parity in it ([`crate::parity`]).
-/// Another name and not a field, so that an engine from before the profile refuses the vault whole: it would append into the positions kept for parity and read a value's runs as consecutive positions, which they are not there.
-pub const SCHEMA_WOVEN: &str = "manifestus.spine.woven";
 
 /// Host + kernel-STEM ring exponent: N = 256.
 pub const HOST_RING_LOG2: u8 = 8;
@@ -56,7 +53,9 @@ pub struct SpineEntry {
     /// It may name more than the generation's own index does (a run whose leaf this commit removes, the blocks a seal gives back): a run held too long costs room and nothing else.
     /// None where the entry does not say: one written before the field existed, or one whose block had no room left for the list. An open that finds None walks the index before its first write, as every open did.
     pub held: Option<Vec<(u64, u64)>>,
-    /// Whether the vault is woven ([`SCHEMA_WOVEN`]): said by the entry's schema, and the same in every entry of a vault.
+    /// Whether the vault is woven: one copy of the tract with row and column parity in it ([`crate::parity`]). Said by the entry's `woven` field, and the same in every entry of a vault.
+    /// A field and not a schema name of its own (the owner, 2026-12-28): the seed reads the spine by this one name and steps over a field it does not know, so it boots a woven vault unchanged, reading only the spine and the kernels' blocks, which a woven vault keeps twice.
+    /// What that gives up: an engine from before the profile does not refuse a woven vault, and would append into the positions kept for parity. No such vault was written before this engine, and none is to be opened by an older one.
     pub woven: bool,
 }
 
@@ -223,7 +222,7 @@ impl SpineEntry {
         };
 
         // Schema id first, standalone — then name:value pairs.
-        put(VsfType::d(vsf::Ascii::lit(if self.woven { SCHEMA_WOVEN } else { SCHEMA })).flatten(), &mut cursor);
+        put(VsfType::d(vsf::Ascii::lit(SCHEMA)).flatten(), &mut cursor);
         let pairs: Vec<(&str, VsfType)> = vec![
             ("gen", VsfType::u(self.gen as usize, false)),
             ("prev", VsfType::hp(self.prev_hash.to_vec())),
@@ -245,6 +244,9 @@ impl SpineEntry {
         };
         // The kernels' place next, and nothing at all where there is none. The vault holds these fields to KERNEL_ROOM before it builds an entry, so the block has room for them.
         pairs.extend(self.kernels.pairs());
+        if self.woven {
+            pairs.push(("woven", VsfType::u0(true)));
+        }
         for (name, value) in pairs {
             put(VsfType::d(vsf::Ascii::name(name)).flatten(), &mut cursor);
             put(value.flatten(), &mut cursor);
@@ -304,8 +306,8 @@ impl SpineEntry {
         let VsfType::d(schema) = parse(block, &mut ptr).map_err(decode_err)? else {
             return Err(Error::Corrupt("expected schema id".into()));
         };
-        let woven = schema == SCHEMA_WOVEN;
-        if !woven && schema != SCHEMA {
+        let mut woven = false;
+        if schema != SCHEMA {
             return Err(Error::Corrupt(format!("foreign schema: {schema}")));
         }
 
@@ -354,6 +356,7 @@ impl SpineEntry {
                 ("bs", v) if as_u64(&v).is_some() => before.starts.extend(as_u64(&v)),
                 ("bc", v) if as_u64(&v).is_some() => before.counts.extend(as_u64(&v)),
                 ("kproven", v) if as_u64(&v).is_some() => proven = as_u64(&v) == Some(1),
+                ("woven", v) if as_u64(&v).is_some() => woven = as_u64(&v) == Some(1),
                 ("xn", v) if as_u64(&v).is_some() => held_n = as_u64(&v),
                 ("xs", v) if as_u64(&v).is_some() => held_starts.extend(as_u64(&v)),
                 ("xc", v) if as_u64(&v).is_some() => held_counts.extend(as_u64(&v)),

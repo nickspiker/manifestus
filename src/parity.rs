@@ -126,7 +126,8 @@ impl Weaver {
     /// The weaver brought to a plow that lies within a span (an open, a commit taken back, an older generation restored): the columns made again from what the span holds below `plow`, each position read by `read`.
     /// The row starts closed: a committed plow stands at a row's first position or just after a parity, so the row XORs to zero below it.
     /// At most 240 blocks are read (a span less its last row).
-    pub fn prime<R: FnMut(u64, &mut Block) -> Result<()>>(&mut self, plow: u64, mut read: R) -> Result<()> {
+    /// The answer is whether the rows read hold their parity: false says a block below the plow is not what was written, in a span that has no column parity yet to say which (each is still mended from its row at its read, by its hash).
+    pub fn prime<R: FnMut(u64, &mut Block) -> Result<()>>(&mut self, plow: u64, mut read: R) -> Result<bool> {
         self.row = ZERO_BLOCK;
         self.row_open = false;
         for c in self.cols.iter_mut() {
@@ -134,11 +135,19 @@ impl Weaver {
         }
         self.span = Some(span_start(plow));
         let mut buf = ZERO_BLOCK;
+        // The rows checked as they are read: a whole row XORs to zero up to its 15th position or its 16th, and the plow's own row up to the plow.
+        let (mut holds, mut row) = (true, ZERO_BLOCK);
         for pos in span_start(plow)..plow {
             read(pos, &mut buf)?;
             xor_into(&mut self.cols[column(pos) as usize], &buf);
+            if column(pos) == ROW - 1 {
+                holds &= row == ZERO_BLOCK || row == buf;
+                row = ZERO_BLOCK;
+            } else {
+                xor_into(&mut row, &buf);
+            }
         }
-        Ok(())
+        Ok(holds && row == ZERO_BLOCK)
     }
 
     /// Content written at `pos`. Where that fills the row to its 15th position the row's parity is the answer, to be written at the 16th.
