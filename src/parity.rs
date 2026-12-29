@@ -186,9 +186,15 @@ impl Weaver {
     }
 
     /// The plow leaving its span: the span's last row, the XOR of each column over the rows above, to be written at these 16 positions. The weaver is then of no span.
-    /// The last of them is the XOR of the 16th column, which is the XOR of the 15 before it in that row as well: every row above XORs to zero over what was written in it.
+    /// The last of them is the XOR of the 15 before it, so the last row XORs to zero as a row.
+    /// It is not taken from the 16th column: a row closed at its 15th position leaves in its 16th what an earlier pass wrote, which a weaver made again from the media ([`Self::prime`]) would have read into that column and one that wrote the span whole would not.
     pub fn seal(&mut self) -> Vec<(u64, Block)> {
         let start = self.span.take().expect("a seal with no span begun") + ((SPAN_ROWS - 1) << ROW_LOG2);
+        let mut corner = ZERO_BLOCK;
+        for c in &self.cols[..ROW as usize - 1] {
+            xor_into(&mut corner, c);
+        }
+        self.cols[ROW as usize - 1] = corner;
         let out = self.cols.iter().enumerate().map(|(c, b)| (start + c as u64, *b)).collect();
         *self = Self::new();
         out

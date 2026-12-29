@@ -43,7 +43,11 @@ fn reads_back(v: &mut V, want: &BTreeMap<u64, Vec<u8>>) {
 /// Every row but the plow's XORs to zero up to its 15th or its 16th position (its last parity is at one or the other), and the plow's row XORs to zero below the plow; with `whole` false only the rows below the plow are held to it (rows ahead may hold what a commit cut short left).
 /// Every column of a span the plow is not in XORs to zero over its 16 rows, its first 15 columns (the 16th holds parities and what earlier passes left); with `whole` false only the spans below the plow's.
 fn parity_holds(dev: &MemDev, spans: u64, plow: u64, whole: bool) {
-    let at = |pos: u64| dev.peek(RING + pos);
+    parity_holds_at(&|pos: u64| dev.peek(RING + pos), spans, plow, whole)
+}
+
+/// [`parity_holds`] over any way of reading a tract position.
+fn parity_holds_at(at: &dyn Fn(u64) -> manifestus::Block, spans: u64, plow: u64, whole: bool) {
     for r in 0..spans * SPAN_ROWS {
         let start = r << ROW_LOG2;
         if r % SPAN_ROWS == SPAN_ROWS - 1 {
@@ -442,4 +446,65 @@ fn the_first_write_checks_what_was_written_last() {
     let mut v = opened(&dev);
     v.put_batch(&[(&key(9_000), val(9_000, 0, 90).as_slice())], 4_000).unwrap();
     assert!(scrubbed(&events).is_empty());
+}
+
+/// A woven vault given two devices lays its one copy over both, block by block (the owner: "the first vault carries even numbered blocks and second carries odd"): tract position 2k is block k of the first device's tract and 2k + 1 block k of the second's, so the tract is twice a device's and the ring is on both.
+/// It keeps what it is given across reopens and laps; the parity holds over the positions so laid; a block lost on either device is mended at its read and found by a pass; and it is not opened with one device, nor a one-device vault with two.
+#[test]
+fn a_woven_vault_alternates_over_two_devices() {
+    let half = 4 * SPAN;
+    let power = Power::on();
+    let (a, b) = (MemDev::fixed(RING + half, &power), MemDev::fixed(RING + half, &power));
+    let spans = 2 * half / SPAN;
+    let open2 = |a: &MemDev, b: &MemDev, now: i64| -> V { Vault::open_woven(Mirror::new(a.clone(), b.clone()), HOST_RING_LOG2, now, DeletePolicy::UnlinkOnly).unwrap() };
+    let at = |a: &MemDev, b: &MemDev, pos: u64| if pos & 1 == 0 { a.peek(RING + (pos >> 1)) } else { b.peek(RING + (pos >> 1)) };
+    let mut want: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    let mut v = open2(&a, &b, 1_000);
+    assert_eq!(v.tract_blocks(), 2 * half, "the tract counts both devices");
+    let mut laps = 0;
+    for turn in 0..1400u64 {
+        let i = turn % 24;
+        let value = val(i, turn, if i % 6 == 5 { 30_000 } else { 200 });
+        let before = plow_of(&v);
+        v.put_batch(&[(&key(i), value.as_slice())], 2_000 + turn as i64).unwrap();
+        laps += (plow_of(&v) < before) as u64;
+        want.insert(i, value);
+        if turn % 97 == 96 {
+            drop(v);
+            v = open2(&a, &b, 3_000 + turn as i64);
+        }
+    }
+    assert!(laps >= 2, "the plow went around: {laps}, plowed {} of {}", v.tract_blocks_plowed(), v.tract_blocks());
+    reads_back(&mut v, &want);
+    agrees(&mut v);
+    let plow = plow_of(&v);
+    drop(v);
+    let (ga, gb) = (a.rebooted(), b.rebooted());
+    parity_holds_at(&|pos| at(&ga, &gb, pos), spans, plow, true);
+    // The ring is on both devices, block for block.
+    assert!((0..RING).all(|l| ga.peek(l) == gb.peek(l)), "the ring is mirrored");
+    // Neither device alone opens it, and a one-device woven vault is not opened with a second device.
+    assert!(Vault::<MemDev, MemDev>::open_woven(Mirror::from_parts(Some(ga.rebooted()), None::<MemDev>).unwrap(), HOST_RING_LOG2, 5_000, DeletePolicy::UnlinkOnly).is_err());
+    let lone = MemDev::fixed(RING + half, &power);
+    drop(open(&lone, 1_000));
+    assert!(Vault::<MemDev, MemDev>::open_woven(Mirror::new(lone.rebooted(), MemDev::fixed(RING + half, &power)), HOST_RING_LOG2, 5_000, DeletePolicy::UnlinkOnly).is_err());
+    // A block lost on either device: the reads mend what is live, the pass finds the rest, and both devices are what they were.
+    let noise = [0xE1u8; manifestus::BLOCK];
+    let sealed: Vec<u64> = (0..spans).map(|s| s * SPAN).filter(|&s| !(s <= plow && plow < s + SPAN)).collect();
+    let mut found = 0;
+    for &span in &sealed {
+        for pos in [span + 3, span + ROW + 6, span + 5 * ROW + 14, span + SPAN - ROW + 2] {
+            let (da, db) = (ga.rebooted(), gb.rebooted());
+            if pos & 1 == 0 { da.poke(RING + (pos >> 1), &noise) } else { db.poke(RING + (pos >> 1), &noise) };
+            let mut v = open2(&da, &db, 6_000);
+            reads_back(&mut v, &want);
+            let pass = v.scrub().unwrap();
+            assert!(pass.unplaced.is_empty(), "position {pos}");
+            drop(v);
+            let differ: Vec<u64> = (0..spans * SPAN).filter(|&p| at(&da, &db, p) != at(&ga, &gb, p)).collect();
+            assert!(differ.is_empty(), "position {pos} lost (plow {plow}): the pass {pass:?}; these differ from what was: {differ:?}");
+            found += 1;
+        }
+    }
+    assert!(found >= 12, "{found}");
 }

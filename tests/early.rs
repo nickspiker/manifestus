@@ -278,7 +278,7 @@ fn an_early_put_into_a_lied_about_clean_space_is_refused_at_the_walks_end() {
 
 #[test]
 fn an_entrys_held_runs_round_trip_and_a_list_that_is_not_sound_says_nothing() {
-    let entry = |held| SpineEntry { gen: 7, prev_hash: [3; 32], ring_log2: HOST_RING_LOG2, tract_blocks: 4096, hamt_hash: [4; 32], hamt_lba: 5, plow: 900, reap: Some(10), live: 20, eagle_time: 30, kernels: Default::default(), held, woven: false };
+    let entry = |held| SpineEntry { gen: 7, prev_hash: [3; 32], ring_log2: HOST_RING_LOG2, tract_blocks: 4096, hamt_hash: [4; 32], hamt_lba: 5, plow: 900, reap: Some(10), live: 20, eagle_time: 30, kernels: Default::default(), held, woven: 0 };
     for held in [None, Some(vec![]), Some(vec![(64, 16), (1000, 3096)])] {
         assert_eq!(SpineEntry::decode(&entry(held.clone()).encode()).unwrap().held, held);
     }

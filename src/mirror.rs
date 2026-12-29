@@ -85,6 +85,16 @@ pub struct Mirror<A: BlockDev, B: BlockDev> {
     keep: Vec<u64>,
     /// The most blocks the cache holds ([`Mirror::with_cache_blocks`]).
     cache_most: usize,
+    /// Where the two devices stop being copies of each other and carry alternate blocks of one copy ([`Mirror::alternate_from`]); None for a mirror, where every position is on both.
+    lanes: Option<u64>,
+}
+
+/// Which device a position is on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Both,
+    A,
+    B,
 }
 
 /// Blocks the index cache holds unless the opener says otherwise ([`Mirror::with_cache_blocks`]): 4 MB.
@@ -103,6 +113,7 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
             uses: 0,
             keep: Vec::new(),
             cache_most: CACHE_BLOCKS,
+            lanes: None,
         }
     }
 
@@ -116,6 +127,69 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
     pub fn with_cache_blocks(mut self, most: usize) -> Self {
         self.cache_most = most;
         self
+    }
+
+    /// From position `base` on, the two devices carry alternate blocks of ONE copy (a woven vault over two halves; the owner, 2026-12-27 and 2026-12-28: "the first vault carries even numbered blocks and second carries odd", "alternate 4kB blocks"): position `base + q` is block `base + q / 2` of the first device where `q` is even and of the second where it is odd. Below `base` every position is on both, as in a mirror (the ring).
+    /// Every call here takes positions of that one space, so nothing above the mirror changes: a run of it is two runs, one a device.
+    /// A thing kept twice in that space (a spine residence, a kernel) is written at an even position and the odd one after it, which is the same block of both devices: what a reader of either device alone finds as its copy (ferros's seed).
+    /// Both devices are needed from then on: neither holds the copy, so one that fails is the failure of the write, not a mirror degraded.
+    pub fn alternate_from(&mut self, base: u64) -> Result<()> {
+        if self.a.is_none() || self.b.is_none() {
+            return Err(Error::Corrupt("one copy alternating over two devices needs both".into()));
+        }
+        debug_assert!(self.pending.is_empty(), "the layout set with appends staged");
+        self.cache.clear();
+        self.lanes = Some(base);
+        Ok(())
+    }
+
+    /// Whether the devices carry alternate blocks of one copy ([`Self::alternate_from`]).
+    pub fn alternating(&self) -> bool {
+        self.lanes.is_some()
+    }
+
+    /// The device, or both, that holds position `lba`, and its block there.
+    fn place(&self, lba: u64) -> (Side, u64) {
+        match self.lanes {
+            Some(base) if lba >= base => {
+                let q = lba - base;
+                (if q & 1 == 0 { Side::A } else { Side::B }, base + (q >> 1))
+            }
+            _ => (Side::Both, lba),
+        }
+    }
+
+    /// A batch of positions as each device's own batch, in the order given: what is on both goes to both.
+    fn split<'b>(&self, blocks: &[(u64, &'b Block)]) -> (Vec<(u64, &'b Block)>, Vec<(u64, &'b Block)>) {
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for &(lba, buf) in blocks {
+            match self.place(lba) {
+                (Side::Both, at) => {
+                    a.push((at, buf));
+                    b.push((at, buf));
+                }
+                (Side::A, at) => a.push((at, buf)),
+                (Side::B, at) => b.push((at, buf)),
+            }
+        }
+        (a, b)
+    }
+
+    /// The blocks of one device a count of positions of the one space takes: the ring's, and half of what is past it, rounded up.
+    fn device_blocks(&self, blocks: u64) -> u64 {
+        match self.lanes {
+            Some(base) if blocks > base => base + (blocks - base).div_ceil(2),
+            _ => blocks,
+        }
+    }
+
+    /// The positions of the one space a device of `blocks` blocks gives: the ring's, and twice what is past it.
+    fn space_blocks(&self, blocks: u64) -> u64 {
+        match self.lanes {
+            // A device with no end of its own says so with the largest count, which stays that.
+            Some(base) if blocks > base && blocks != u64::MAX => base + ((blocks - base) << 1),
+            _ => blocks,
+        }
     }
 
     /// A block just read from the media at `lba` joins the cache while there is room, and puts nothing out: the open's walk reads the whole tree ([`crate::hamt::Hamt::walk_tree_step`]), and the gets after it find their nodes here.
@@ -142,6 +216,7 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
             uses: 0,
             keep: Vec::new(),
             cache_most: CACHE_BLOCKS,
+            lanes: None,
         })
     }
 
@@ -312,6 +387,10 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
     pub fn write_verified(&mut self, lba: u64, buf: &Block) -> Result<()> {
         self.drain()?;
         self.forget(lba);
+        let (side, lba) = self.place(lba);
+        if side != Side::Both {
+            return self.write_alternate(&[(lba, buf)], side);
+        }
         match (self.a.as_mut(), self.b.as_mut()) {
             (Some(a), b) => {
                 // Primary must land or the op fails — secondary deliberately untouched on primary failure.
@@ -335,6 +414,27 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
         self.drain()?;
         for i in 0..count {
             self.forget(lba + i);
+        }
+        if let Some(base) = self.lanes {
+            // A run past the ring is two runs, one a device; a run that crosses the ring's end is taken apart there.
+            if lba + count > base {
+                if lba < base {
+                    self.erase(lba, base - lba)?;
+                    return self.erase(base, lba + count - base);
+                }
+                let (q, end) = (lba - base, lba + count - base);
+                // The first device holds the even positions from `q` up, the second the odd ones.
+                let (a_first, a_end) = (q.div_ceil(2), end.div_ceil(2));
+                let (b_first, b_end) = (q >> 1, end >> 1);
+                let (a, b) = (self.a.as_mut().ok_or_else(lost)?, self.b.as_mut().ok_or_else(lost)?);
+                if a_end > a_first {
+                    erase_one(a, base + a_first, a_end - a_first, &mut self.scratch)?;
+                }
+                if b_end > b_first {
+                    erase_one(b, base + b_first, b_end - b_first, &mut self.scratch)?;
+                }
+                return Ok(());
+            }
         }
         match (self.a.as_mut(), self.b.as_mut()) {
             (Some(a), b) => {
@@ -362,6 +462,10 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
     fn write_verified_batch_now(&mut self, blocks: &[(u64, &Block)]) -> Result<()> {
         for &(lba, _) in blocks {
             self.forget(lba);
+        }
+        if self.lanes.is_some() {
+            let (to_a, to_b) = self.split(blocks);
+            return self.write_split(&to_a, &to_b);
         }
         // The parallel fan-out needs std threads; a no_std embedder always takes the sequential path below (the same write, flush, read back and compare, the primary first).
         #[cfg(feature = "std")]
@@ -404,11 +508,44 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
         }
     }
 
-    /// The most blocks every present device can hold ([`BlockDev::max_blocks`]): the smallest of them.
+    /// Each device's own batch written and verified, where the devices carry alternate blocks ([`Self::alternate_from`]): the first device's whole batch before the second's first block, or the two at once where there are threads and the batches are worth them.
+    /// Either one failing fails the write: there is no second copy of what a device carries alone.
+    fn write_split(&mut self, to_a: &[(u64, &Block)], to_b: &[(u64, &Block)]) -> Result<()> {
+        let (a, b) = (self.a.as_mut().ok_or_else(lost)?, self.b.as_mut().ok_or_else(lost)?);
+        #[cfg(feature = "std")]
+        {
+            if to_a.len() >= PAR_BATCH_THRESHOLD && to_b.len() >= PAR_BATCH_THRESHOLD {
+                let (a_res, b_res) = std::thread::scope(|s| {
+                    let bh = s.spawn(move || write_each(b, to_b));
+                    let a_res = write_each(a, to_a);
+                    (a_res, bh.join())
+                });
+                a_res?;
+                return b_res.map_err(|_| Error::Corrupt("the second device's writer did not finish".into()))?;
+            }
+        }
+        if !to_a.is_empty() {
+            write_each(a, to_a)?;
+        }
+        if !to_b.is_empty() {
+            write_each(b, to_b)?;
+        }
+        Ok(())
+    }
+
+    /// Blocks of one device alone, written and verified.
+    fn write_alternate(&mut self, blocks: &[(u64, &Block)], side: Side) -> Result<()> {
+        match side {
+            Side::A => self.write_split(blocks, &[]),
+            _ => self.write_split(&[], blocks),
+        }
+    }
+
+    /// The most blocks every present device can hold ([`BlockDev::max_blocks`]): the smallest of them, as positions of the one space.
     pub fn max_blocks(&self) -> u64 {
         let a = self.a.as_ref().map_or(u64::MAX, |d| d.max_blocks());
         let b = self.b.as_ref().map_or(u64::MAX, |d| d.max_blocks());
-        a.min(b)
+        self.space_blocks(a.min(b))
     }
 
     /// Extend every present device to `new_blocks`, same failure matrix as writes: primary must grow or the op fails; a secondary that refuses is dropped for the session (`degraded` flips) — the primary carries the new geometry alone.
@@ -423,6 +560,11 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
 
     fn grow_with(&mut self, old_blocks: Option<u64>, new_blocks: u64) -> Result<()> {
         self.drain()?;
+        let (old_blocks, new_blocks) = (old_blocks.map(|o| self.device_blocks(o)), self.device_blocks(new_blocks));
+        if self.lanes.is_some() {
+            grow_dev(self.a.as_mut().ok_or_else(lost)?, old_blocks, new_blocks)?;
+            return grow_dev(self.b.as_mut().ok_or_else(lost)?, old_blocks, new_blocks);
+        }
         match (self.a.as_mut(), self.b.as_mut()) {
             (Some(a), b) => {
                 grow_dev(a, old_blocks, new_blocks)?;
@@ -457,6 +599,11 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
             buf.copy_from_slice(b);
             return Ok(());
         }
+        match self.place(lba) {
+            (Side::A, at) => return self.a.as_mut().ok_or_else(lost)?.read(at, buf),
+            (Side::B, at) => return self.b.as_mut().ok_or_else(lost)?.read(at, buf),
+            (Side::Both, _) => {}
+        }
         if let Some(a) = self.a.as_mut() {
             return a.read(lba, buf);
         }
@@ -464,6 +611,39 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
             return b.read(lba, buf);
         }
         Err(Error::Corrupt("mirror has no devices".into()))
+    }
+
+    /// Positions that are each on one device, read as two lists with each device's reads in flight together, `out[i]` from `lbas[i]`; nothing staged is looked at (the callers have).
+    fn read_split(&mut self, lbas: &[u64], out: &mut [Block]) -> Result<()> {
+        let (mut ia, mut ib, mut la, mut lb): (Vec<usize>, Vec<usize>, Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (i, &lba) in lbas.iter().enumerate() {
+            match self.place(lba) {
+                (Side::B, at) => {
+                    ib.push(i);
+                    lb.push(at);
+                }
+                // What is on both is read from the first, as a mirror reads.
+                (_, at) => {
+                    ia.push(i);
+                    la.push(at);
+                }
+            }
+        }
+        // WHY the max: one buffer serves both devices' reads in turn, so it is as long as the longer list. PROOF: sized to either list alone, the other's read would be handed a slice past its end.
+        let mut got: Vec<Block> = alloc::vec![ZERO_BLOCK; la.len().max(lb.len())];
+        if !la.is_empty() {
+            self.a.as_mut().ok_or_else(lost)?.read_many(&la, &mut got[..la.len()])?;
+            for (&i, b) in ia.iter().zip(&got) {
+                out[i] = *b;
+            }
+        }
+        if !lb.is_empty() {
+            self.b.as_mut().ok_or_else(lost)?.read_many(&lb, &mut got[..lb.len()])?;
+            for (&i, b) in ib.iter().zip(&got) {
+                out[i] = *b;
+            }
+        }
+        Ok(())
     }
 
     /// Consecutive blocks from `lba` from the first healthy device as one I/O (a value's furrows are a run); a run touching a staged append reads block by block, so the staging is seen.
@@ -474,6 +654,10 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
                 self.read(lba + i as u64, b)?;
             }
             return Ok(());
+        }
+        if self.lanes.is_some_and(|base| end > base) {
+            let lbas: Vec<u64> = (lba..end).collect();
+            return self.read_split(&lbas, out);
         }
         if let Some(a) = self.a.as_mut() {
             return a.read_run(lba, out);
@@ -491,6 +675,9 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
                 self.read(lba, b)?;
             }
             return Ok(());
+        }
+        if self.lanes.is_some() {
+            return self.read_split(lbas, out);
         }
         if let Some(a) = self.a.as_mut() {
             return a.read_many(lbas, out);
@@ -512,12 +699,12 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
         Ok(())
     }
 
-    /// Smallest capacity across present devices — the addressable envelope.
+    /// Smallest capacity across present devices — the addressable envelope, as positions of the one space where the devices alternate.
     pub fn block_count(&self) -> u64 {
         let a = self.a.as_ref().map(|d| d.block_count());
         let b = self.b.as_ref().map(|d| d.block_count());
         match (a, b) {
-            (Some(x), Some(y)) => x.min(y),
+            (Some(x), Some(y)) => self.space_blocks(x.min(y)),
             (Some(x), None) => x,
             (None, Some(y)) => y,
             (None, None) => 0,
@@ -549,6 +736,11 @@ impl<A: BlockDev, B: BlockDev> Mirror<A, B> {
         self.cache.clear();
         (self.a.as_mut(), self.b.as_mut())
     }
+}
+
+/// A device gone where the devices carry alternate blocks of one copy: nothing stands in for it.
+fn lost() -> Error {
+    Error::Corrupt("a device of the two that alternate is gone".into())
 }
 
 /// write → flush → read back → compare; one retry; then hard error. The flush before read-back makes the verification meaningful on O_DIRECT paths and bounds data loss on buffered fallbacks.

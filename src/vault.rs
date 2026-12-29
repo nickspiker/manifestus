@@ -476,6 +476,15 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
 
     fn genesis(mut mirror: Mirror<A, B>, ring_log2: u8, now: i64, policy: crate::DeletePolicy, woven: bool) -> Result<Self> {
         let n = 1u64 << ring_log2;
+        // A woven vault given two devices lays its one copy over both, block by block; given one, on that one.
+        let layout: u8 = match (woven, mirror.has_a() && mirror.has_b()) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+        };
+        if layout == 2 {
+            mirror.alternate_from(n)?;
+        }
         let total = mirror.block_count();
         if total <= n {
             return Err(Error::Corrupt(format!(
@@ -507,7 +516,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             eagle_time: now,
             kernels: Kernels::default(),
             held: Some(Vec::new()),
-            woven,
+            woven: layout,
         };
         ring.append(&entry)?;
         let tract = Tract {
@@ -663,7 +672,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             eagle_time: now,
             kernels: Kernels::default(),
             held: Some(Vec::new()),
-            woven: false,
+            woven: 0,
         };
         ring.append(&entry)?;
         Ok(Self {
@@ -789,6 +798,13 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             .head()
             .ok_or_else(|| Error::Corrupt("bootstrap found entries but head search found none".into()))?
             .clone();
+        // The layout is the vault's, and the devices must be the ones it was laid over: a copy alternating over two is on neither alone, and one device's copy is not to be read as alternating because a second device is there.
+        match (head.woven, ring.mirror().has_a() && ring.mirror().has_b()) {
+            (2, true) => ring.mirror().alternate_from(tract_base)?,
+            (2, false) => return Err(Error::Corrupt("a woven vault laid over two devices, opened with one".into())),
+            (1, true) => return Err(Error::Corrupt("a woven vault of one device, opened with two".into())),
+            _ => {}
+        }
         let mut tract = Tract {
             base: tract_base,
             len: head.tract_blocks,
@@ -798,12 +814,12 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             reserve_waived: false,
             held: Vec::new(),
             back: false,
-            weave: head.woven.then(crate::tract::Weave::default),
+            weave: (head.woven != 0).then(crate::tract::Weave::default),
         };
-        if head.woven && policy == crate::DeletePolicy::ZeroIsErase {
+        if head.woven != 0 && policy == crate::DeletePolicy::ZeroIsErase {
             return Err(Error::Corrupt("a woven vault unlinks what it deletes: ZeroIsErase writes in place, which its parity would not follow".into()));
         }
-        if head.woven && root.is_some() {
+        if head.woven != 0 && root.is_some() {
             return Err(Error::Corrupt("a woven vault of the migrating profile: its residences have no place in a woven tract yet".into()));
         }
         // Migrating profile: the spine's residences are runs of this tract, held before anything is appended.
@@ -873,6 +889,15 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             span += crate::parity::SPAN;
         }
         Ok(out)
+    }
+
+    /// The layout a spine entry of this vault says ([`SpineEntry::woven`]): 0 mirrored, 1 woven on one device, 2 woven and alternating over two.
+    fn woven_layout(&self) -> u8 {
+        match (self.tract.weave.is_some(), self.ring.mirror_ref().alternating()) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+        }
     }
 
     /// Whether the open's walk is done: the live set known, every write going without waiting.
@@ -1778,7 +1803,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             kernels,
             // The extents' runs held now: every run the index being committed names, and at most a run its commit lets go (the table follows the commit, `vault/extents.rs`).
             held: Some(held_joined(&self.ext_held)),
-            woven: self.tract.weave.is_some(),
+            woven: self.woven_layout(),
         };
         if let Err(e) = self.ring.append(&entry) {
             // The entry did not land: the live set is the head's again, and the rest of the engine with it, whatever kind of error the device gave.
@@ -2277,7 +2302,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
             kernels: head.kernels.clone(),
             // And the head's held runs: the root is the head's, so the extents are.
             held: head.held.clone(),
-            woven: self.tract.weave.is_some(),
+            woven: self.woven_layout(),
         };
         self.ring.append(&entry)?;
         self.refence()

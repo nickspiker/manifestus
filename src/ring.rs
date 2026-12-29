@@ -56,7 +56,8 @@ pub struct SpineEntry {
     /// Whether the vault is woven: one copy of the tract with row and column parity in it ([`crate::parity`]). Said by the entry's `woven` field, and the same in every entry of a vault.
     /// A field and not a schema name of its own (the owner, 2026-12-28): the seed reads the spine by this one name and steps over a field it does not know, so it boots a woven vault unchanged, reading only the spine and the kernels' blocks, which a woven vault keeps twice.
     /// What that gives up: an engine from before the profile does not refuse a woven vault, and would append into the positions kept for parity. No such vault was written before this engine, and none is to be opened by an older one.
-    pub woven: bool,
+    /// 0 for a mirrored vault; 1 for a woven one on one device; 2 for a woven one whose copy alternates block by block over two devices ([`crate::Mirror::alternate_from`]), the tract's length then counting both.
+    pub woven: u8,
 }
 
 /// Where one kernel lies, as a spine entry carries it: enough to read the kernel and check it with no index walk.
@@ -244,8 +245,8 @@ impl SpineEntry {
         };
         // The kernels' place next, and nothing at all where there is none. The vault holds these fields to KERNEL_ROOM before it builds an entry, so the block has room for them.
         pairs.extend(self.kernels.pairs());
-        if self.woven {
-            pairs.push(("woven", VsfType::u0(true)));
+        if self.woven != 0 {
+            pairs.push(("woven", VsfType::u(self.woven as usize, false)));
         }
         for (name, value) in pairs {
             put(VsfType::d(vsf::Ascii::name(name)).flatten(), &mut cursor);
@@ -306,7 +307,7 @@ impl SpineEntry {
         let VsfType::d(schema) = parse(block, &mut ptr).map_err(decode_err)? else {
             return Err(Error::Corrupt("expected schema id".into()));
         };
-        let mut woven = false;
+        let mut woven = 0u8;
         if schema != SCHEMA {
             return Err(Error::Corrupt(format!("foreign schema: {schema}")));
         }
@@ -356,7 +357,14 @@ impl SpineEntry {
                 ("bs", v) if as_u64(&v).is_some() => before.starts.extend(as_u64(&v)),
                 ("bc", v) if as_u64(&v).is_some() => before.counts.extend(as_u64(&v)),
                 ("kproven", v) if as_u64(&v).is_some() => proven = as_u64(&v) == Some(1),
-                ("woven", v) if as_u64(&v).is_some() => woven = as_u64(&v) == Some(1),
+                // WHY the match: the value is read off the block and names one of two layouts. PROOF: any other number is a layout this engine does not have, and reading its tract as one of these two would take other blocks for a value's.
+                ("woven", v) if as_u64(&v).is_some() => {
+                    woven = match as_u64(&v) {
+                        Some(1) => 1,
+                        Some(2) => 2,
+                        other => return Err(Error::Corrupt(format!("a woven layout this engine does not have: {other:?}"))),
+                    }
+                }
                 ("xn", v) if as_u64(&v).is_some() => held_n = as_u64(&v),
                 ("xs", v) if as_u64(&v).is_some() => held_starts.extend(as_u64(&v)),
                 ("xc", v) if as_u64(&v).is_some() => held_counts.extend(as_u64(&v)),
@@ -405,7 +413,7 @@ impl SpineEntry {
             return Err(Error::Corrupt("tract of zero blocks".into()));
         }
         // WHY/PROOF: a woven tract is whole spans, since a position's row and column are its low bits; a length read off the block that is not would put the grid's last span past the tract's end, and the plow's step over that span's last row would wrap into the first.
-        if entry.woven && entry.tract_blocks % crate::parity::SPAN != 0 {
+        if entry.woven != 0 && entry.tract_blocks % crate::parity::SPAN != 0 {
             return Err(Error::Corrupt(format!("a woven tract of {} blocks is not whole spans", entry.tract_blocks)));
         }
         // WHY/PROOF: the cursors obey reap ≤ plow ≤ reap + len in every committed generation (append refuses past clean space, the grow realigns to old_len ≤ new_len, the derived reap is at most the plow and at least plow − len); `clean_blocks` subtracts by that invariant and would wrap on an entry that breaks it.
@@ -1134,7 +1142,7 @@ mod tests {
             eagle_time: 1,
             kernels: Kernels::default(),
             held: None,
-            woven: false,
+            woven: 0,
         }
     }
 
