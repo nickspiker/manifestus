@@ -11,7 +11,7 @@
 //! Liveness is the caller's knowledge (the HAMT), injected via [`Liveness`].
 
 use alloc::vec::Vec;
-use crate::block::{Block, BlockDev};
+use crate::block::{Block, BlockDev, ZERO_BLOCK};
 use crate::error::{Error, Result};
 use crate::mirror::Mirror;
 use crate::ring::MAGIC;
@@ -374,6 +374,11 @@ impl Tract {
             Ok((block, _)) => {
                 let written = mirror.write_verified(base + lba, &block).is_ok();
                 mirror.emit(crate::events::StorageEvent::Mended { lba, written });
+                // A span that lost one block is the likeliest to have lost another: its parity is checked whole now, while one more loss can still be placed (the owner, 2026-12-28: scrub the span a read just mended a block in).
+                // What that finds is the event's to say; the read has its block either way.
+                if written {
+                    let _ = self.scrub_span(mirror, crate::parity::span_start(lba));
+                }
                 Ok(block)
             }
             Err(e) => {
@@ -381,6 +386,45 @@ impl Tract {
                 Err(e)
             }
         }
+    }
+
+    /// Whether the span starting at tract position `span` is one the plow has written and left: its last row is written, so it checks against its own parity ([`crate::parity::scrub_span`]).
+    /// The span the plow stands in has no last row yet, and on the tract's first pass the spans ahead of the plow hold whatever the device held before the vault.
+    pub fn span_sealed(&self, span: u64) -> bool {
+        let at = crate::parity::span_start(self.plow % self.len);
+        span != at && (self.plow >= self.len || span < at)
+    }
+
+    /// One span checked against its own parity, with no hash, and what the parity can place written back, verified: the span starting at tract position `span`.
+    /// `Ok(None)` for a span that is not to be checked ([`Self::span_sealed`]) and on a mirrored tract; else what was found, which is also emitted where the span did not hold ([`crate::events::StorageEvent::Scrubbed`]).
+    /// A block that cannot be read is taken as zeros: its row and its column then fail by its true content, and it is placed and written like any other loss.
+    pub fn scrub_span<A: BlockDev, B: BlockDev>(&self, mirror: &mut Mirror<A, B>, span: u64) -> Result<Option<crate::parity::Scrubbed>> {
+        use crate::parity::{Scrubbed, SPAN};
+        if self.weave.is_none() || !self.span_sealed(span) {
+            return Ok(None);
+        }
+        // WHY/PROOF: `span` is the caller's; one that is not a span's start inside the tract would read 256 blocks across two spans or past the tract's end into another region of the device.
+        if span % SPAN != 0 || span >= self.len {
+            return Err(Error::Bounds(span));
+        }
+        let mut held = alloc::vec![ZERO_BLOCK; SPAN as usize];
+        for (i, b) in held.iter_mut().enumerate() {
+            if mirror.read(self.base + span + i as u64, b).is_err() {
+                *b = ZERO_BLOCK;
+            }
+        }
+        let found = crate::parity::scrub_span(&held);
+        match &found {
+            Scrubbed::Clean => {}
+            Scrubbed::Mended(writes) => {
+                for (p, b) in writes {
+                    mirror.write_verified(self.base + span + p, b)?;
+                }
+                mirror.emit(crate::events::StorageEvent::Scrubbed { span, written: writes.len() as u64, placed: true });
+            }
+            Scrubbed::Unplaced => mirror.emit(crate::events::StorageEvent::Scrubbed { span, written: 0, placed: false }),
+        }
+        Ok(Some(found))
     }
 
     /// The top of the stretch an append may take, as a monotone cursor: the reap's edge, or the fence limit where that is lower (the blocks between them are clean, and the last K generations still name them).

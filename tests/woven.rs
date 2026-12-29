@@ -325,3 +325,62 @@ fn a_lost_block_is_mended_at_its_read() {
         assert!(dev.peek(RING + p) == good.peek(RING + p), "position {p} written back as it was");
     }
 }
+
+/// A whole pass when asked: a vault that lost nothing checks clean over every span the plow has left and no other; one block lost anywhere in them, parity and blocks nothing names included, is found with no hash and written back; two under one parity are reported and nothing is written.
+#[test]
+fn a_scrub_finds_what_no_read_finds() {
+    let spans = 16;
+    let dev = MemDev::fixed(RING + spans * SPAN, &Power::on());
+    let plow = {
+        let mut v = open(&dev, 1_000);
+        for turn in 0..40u64 {
+            let items: Vec<(u64, Vec<u8>)> = (0..6).map(|j| (turn * 6 + j, val(turn * 6 + j, 0, if j == 5 { 50_000 } else { 90 }))).collect();
+            let keys: Vec<[u8; 32]> = items.iter().map(|(i, _)| key(*i)).collect();
+            let refs: Vec<(&[u8; 32], &[u8])> = keys.iter().zip(&items).map(|(k, (_, v))| (k, v.as_slice())).collect();
+            v.put_batch(&refs, 2_000 + turn as i64).unwrap();
+        }
+        plow_of(&v)
+    };
+    let left = plow / SPAN;
+    assert!(left >= 3 && plow < spans * SPAN, "the plow has left three spans on its first pass: {plow}");
+    let good = dev.rebooted();
+    let opened = |dev: &MemDev| -> V {
+        let m = Mirror::from_parts(Some(dev.clone()), None::<MemDev>).unwrap();
+        Vault::open_woven(m, HOST_RING_LOG2, 3_000, DeletePolicy::UnlinkOnly).unwrap()
+    };
+    let same = |a: &MemDev, b: &MemDev| (0..spans * SPAN).all(|p| a.peek(RING + p) == b.peek(RING + p));
+    let found = opened(&good.rebooted()).scrub().unwrap();
+    assert_eq!((found.clean, found.mended, found.written, found.unplaced.len() as u64), (left, 0, 0, 0), "the spans ahead of the plow are not checked");
+    let noise = [0x5Au8; manifestus::BLOCK];
+    let (mut placed, mut by_read) = (0u64, 0u64);
+    for pos in (0..left * SPAN).step_by(5) {
+        let dev = good.rebooted();
+        dev.poke(RING + pos, &noise);
+        let found = opened(&dev).scrub().unwrap();
+        assert!(found.unplaced.is_empty(), "position {pos}");
+        if found.mended == 0 {
+            // The open's own walk read the block, an index node, and mended it by its hash before the pass came to it; or it is a row's 16th position the row did not use, covered by nothing and holding nothing, where the noise stays.
+            assert!(same(&dev, &good) || pos % ROW == ROW - 1, "position {pos} is covered");
+            by_read += same(&dev, &good) as u64;
+            continue;
+        }
+        assert_eq!((found.clean, found.mended, found.written), (left - 1, 1, 1), "position {pos}");
+        assert!(same(&dev, &good), "position {pos} written back as it was");
+        placed += 1;
+    }
+    println!("placed by the pass {placed}, mended by the open's reads {by_read}");
+    assert!(placed > 100, "{placed}");
+    // Two under one parity: said, and nothing written.
+    let dev = good.rebooted();
+    dev.poke(RING + SPAN + (2 << ROW_LOG2), &noise);
+    dev.poke(RING + SPAN + (2 << ROW_LOG2) + 1, &noise);
+    let before = dev.rebooted();
+    let found = opened(&dev).scrub().unwrap();
+    assert_eq!((found.clean, found.mended, found.unplaced.clone()), (left - 1, 0, vec![SPAN]));
+    assert!(same(&dev, &before), "nothing written where the parity cannot place the loss");
+    // The span the plow stands in is not checked, whatever it holds.
+    let dev = good.rebooted();
+    dev.poke(RING + left * SPAN + ROW + 3, &noise);
+    let found = opened(&dev).scrub().unwrap();
+    assert_eq!((found.clean, found.mended, found.unplaced.len()), (left, 0, 0));
+}

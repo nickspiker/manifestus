@@ -296,6 +296,109 @@ pub fn mend<R: FnMut(u64, &mut Block) -> Result<()>, H: Fn(&Block) -> bool>(pos:
     Err(Error::Corrupt(alloc::format!("the block at position {pos} failed its hash and its span's parity does not make it again")))
 }
 
+/// What [`scrub_span`] found in a span.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scrubbed {
+    /// Every row XORs to zero up to its last parity and every column over its 16 rows.
+    Clean,
+    /// The span was brought back to that by writing these blocks, as (position within the span, block): a lost block found where a row and a column that do not check cross and made again from its column, a row's last parity made again from its row, and the span's last row written where it was not the XOR of the rows above (a span the plow left without sealing).
+    Mended(Vec<(u64, Block)>),
+    /// The span does not check and its parity does not say which blocks are at fault: more is lost in it than a row and a column can place. Nothing is to be written; its live blocks are still mended one by one at their reads, by their hashes, where the parity that is left carries them.
+    Unplaced,
+}
+
+/// A span checked against its own parity with no hash, for what no reader checks: the parity blocks themselves, and blocks nothing names any more, whose loss would otherwise sit unseen until the live block beside it is lost too.
+/// `span` is the span's 256 blocks as the media holds them, of a span the plow has left (a span being written has no last row yet, and is not to be given here).
+/// A row checks when it XORs to zero up to its 15th or its 16th position, a column of the first 15 when it XORs to zero over its 16 rows.
+/// A block lost at a position of content shows as its row and its column both failing by the same difference, and is made again from the column; the answer is given only where every row and column checks once the blocks are written, so a guess that mends one line and not the other is never written.
+pub fn scrub_span(span: &[Block]) -> Scrubbed {
+    assert!(span.len() as u64 == SPAN, "a span is {SPAN} blocks");
+    let mut held: Vec<Block> = span.to_vec();
+    let at = |r: u64, c: u64| ((r << ROW_LOG2) + c) as usize;
+    // A row's XOR up to its 15th position, and whether it checks there or with its 16th.
+    let row_state = |held: &[Block], r: u64| -> (Block, bool) {
+        let mut x = ZERO_BLOCK;
+        for c in 0..ROW - 1 {
+            xor_into(&mut x, &held[at(r, c)]);
+        }
+        let ok = x == ZERO_BLOCK || x == held[at(r, ROW - 1)];
+        (x, ok)
+    };
+    let col_state = |held: &[Block], c: u64| -> Block {
+        let mut x = ZERO_BLOCK;
+        for r in 0..SPAN_ROWS {
+            xor_into(&mut x, &held[at(r, c)]);
+        }
+        x
+    };
+    let mut writes: Vec<u64> = Vec::new();
+    for r in 0..SPAN_ROWS - 1 {
+        let (x, ok) = row_state(&held, r);
+        if ok {
+            continue;
+        }
+        // The columns that fail by the very difference this row fails by: the block where they cross is the one lost.
+        // A row closed at its 15th position fails by `x`; one closed at its 16th by `x` and that parity together.
+        let mut with_16th = x;
+        xor_into(&mut with_16th, &held[at(r, ROW - 1)]);
+        let crossing: Vec<u64> = (0..ROW - 1).filter(|&c| {
+            let s = col_state(&held, c);
+            s != ZERO_BLOCK && (s == x || s == with_16th)
+        }).collect();
+        match crossing[..] {
+            [c] => {
+                let s = col_state(&held, c);
+                xor_into(&mut held[at(r, c)], &s);
+                writes.push(at(r, c) as u64);
+            }
+            // No column fails with it: the loss is in the row's 16th position, a parity no column of content covers, made again as the XOR of the 15 before it.
+            [] if (0..ROW - 1).all(|c| col_state(&held, c) == ZERO_BLOCK) => {
+                held[at(r, ROW - 1)] = x;
+                writes.push(at(r, ROW - 1) as u64);
+            }
+            _ => return Scrubbed::Unplaced,
+        }
+    }
+    // Every row checks now. Columns that do not, or a last row that does not XOR to zero, are the span's last row not being the XOR of the rows above: written so, with its 16th position the XOR of its first 15.
+    // The last row checks as a row when all 16 of it XOR to zero: its 16th position is the XOR of its first 15.
+    let last_row = |held: &[Block]| -> bool {
+        let mut x = ZERO_BLOCK;
+        for c in 0..ROW {
+            xor_into(&mut x, &held[at(SPAN_ROWS - 1, c)]);
+        }
+        x == ZERO_BLOCK
+    };
+    if (0..ROW - 1).any(|c| col_state(&held, c) != ZERO_BLOCK) || !last_row(&held) {
+        let last = SPAN_ROWS - 1;
+        let mut corner = ZERO_BLOCK;
+        for c in 0..ROW - 1 {
+            let mut x = ZERO_BLOCK;
+            for r in 0..last {
+                xor_into(&mut x, &held[at(r, c)]);
+            }
+            xor_into(&mut corner, &x);
+            if held[at(last, c)] != x {
+                held[at(last, c)] = x;
+                writes.push(at(last, c) as u64);
+            }
+        }
+        if held[at(last, ROW - 1)] != corner {
+            held[at(last, ROW - 1)] = corner;
+            writes.push(at(last, ROW - 1) as u64);
+        }
+    }
+    let whole = (0..SPAN_ROWS - 1).all(|r| row_state(&held, r).1) && (0..ROW - 1).all(|c| col_state(&held, c) == ZERO_BLOCK) && last_row(&held);
+    if !whole {
+        return Scrubbed::Unplaced;
+    }
+    if writes.is_empty() {
+        return Scrubbed::Clean;
+    }
+    writes.sort_unstable();
+    writes.dedup();
+    Scrubbed::Mended(writes.into_iter().map(|p| (p, held[p as usize])).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,5 +692,74 @@ mod tests {
             |b| blake3::hash(b) == hash,
         );
         assert_eq!(got.unwrap().1, Mended::Column);
+    }
+
+    fn scrubbed_to(media: &[Block], good: &[Block]) -> Vec<u64> {
+        match scrub_span(media) {
+            Scrubbed::Mended(writes) => {
+                let mut after = media.to_vec();
+                for (p, b) in &writes {
+                    after[*p as usize] = *b;
+                }
+                assert!(after == good, "the span is what it was");
+                writes.into_iter().map(|(p, _)| p).collect()
+            }
+            other => panic!("not mended: {:?}", matches!(other, Scrubbed::Clean)),
+        }
+    }
+
+    /// A sealed span checks clean; one lost block at any position, content, parity or stale, is placed with no hash and made again; the span's last row unwritten is written.
+    #[test]
+    fn a_scrub_places_one_lost_block_with_no_hash() {
+        for sizes in [&[3u64, 5][..], &[14], &[1], &[40, 1, 2]] {
+            let (good, _, _) = written(11, 1, sizes, 0);
+            assert_eq!(scrub_span(&good), Scrubbed::Clean, "commits {sizes:?}");
+            for pos in 0..SPAN {
+                let mut media = good.clone();
+                media[pos as usize] = [0x9E; crate::BLOCK];
+                // A row's 16th position that the row does not use (its parity at the 15th) holds what an earlier pass left, and nothing covers it: changing it changes nothing that is checked.
+                if scrub_span(&media) == Scrubbed::Clean {
+                    assert!(column(pos) == ROW - 1 && row(pos) != SPAN_ROWS - 1, "position {pos} of commits {sizes:?} is covered");
+                    continue;
+                }
+                assert_eq!(scrubbed_to(&media, &good), alloc::vec![pos], "position {pos} of commits {sizes:?}");
+            }
+        }
+    }
+
+    /// A span the plow left without sealing (its last row holds what an earlier pass left) has that row written; with a block lost as well its parity cannot place it, and nothing is written.
+    #[test]
+    fn a_scrub_seals_a_span_left_unsealed() {
+        let (good, _, _) = written(12, 1, &[6, 2], 0);
+        let mut media = good.clone();
+        for p in (SPAN - ROW)..SPAN {
+            media[p as usize] = [0x44; crate::BLOCK];
+        }
+        assert_eq!(scrubbed_to(&media, &good).len() as u64, ROW);
+        media[37] = ZERO_BLOCK;
+        assert_eq!(scrub_span(&media), Scrubbed::Unplaced);
+    }
+
+    /// Two lost in one row and two in one column are placed and made again; four at a rectangle's corners are not, and nothing is written.
+    #[test]
+    fn a_scrub_writes_nothing_it_cannot_place() {
+        let (good, _, _) = written(13, 1, &[14], 0);
+        let mut media = good.clone();
+        for p in [(3 << ROW_LOG2) + 2, (3 << ROW_LOG2) + 9] {
+            media[p as usize] = ZERO_BLOCK;
+        }
+        assert_eq!(scrub_span(&media), Scrubbed::Unplaced, "two under one parity: the row fails by both at once and no column fails by that");
+        let mut media = good.clone();
+        for p in [(3 << ROW_LOG2) + 2, (8 << ROW_LOG2) + 2] {
+            media[p as usize] = ZERO_BLOCK;
+        }
+        assert_eq!(scrub_span(&media), Scrubbed::Unplaced, "two in one column: the column fails by both at once");
+        let mut media = good.clone();
+        for p in [(3 << ROW_LOG2) + 2, (8 << ROW_LOG2) + 9] {
+            media[p as usize] = ZERO_BLOCK;
+        }
+        let mut at = scrubbed_to(&media, &good);
+        at.sort_unstable();
+        assert_eq!(at, alloc::vec![(3 << ROW_LOG2) + 2, (8 << ROW_LOG2) + 9], "two in different rows and columns are each placed");
     }
 }

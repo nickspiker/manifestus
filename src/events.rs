@@ -31,6 +31,8 @@ pub enum StorageEvent {
     Mended { lba: u64, written: bool },
     /// A block of a woven tract failed its reader's check and its span's parity did not make it again: the read is refused as a mirrored vault's is. (tract position)
     MendRefused { lba: u64 },
+    /// A span of a woven tract was checked against its own parity ([`crate::parity::scrub_span`]) and did not hold: `written` blocks of it were made again and written, or none where `placed` is false, its parity not saying which blocks are at fault (its live blocks are still mended at their reads). A span that checks emits nothing. (the span's first tract position)
+    Scrubbed { span: u64, written: u64, placed: bool },
 }
 
 /// The injected sink. Implementations must be cheap and non-blocking from the engine's point of view — buffering and durability are the embedder's problem, not the engine's.

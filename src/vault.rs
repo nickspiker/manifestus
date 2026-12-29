@@ -853,6 +853,28 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         Ok(v)
     }
 
+    /// A whole pass over a woven vault's parity, when asked (settings or the cable; the owner, 2026-12-28): every span the plow has written and left is checked against its own parity with no hash, and what the parity can place is written back ([`Tract::scrub_span`]).
+    /// It finds what no read finds: a lost parity block, and a lost block nothing names any more, either of which would leave the live blocks beside it with one line of parity where they had two.
+    /// A mirrored vault has no parity and answers with nothing checked.
+    pub fn scrub(&mut self) -> Result<Scrub> {
+        let mut out = Scrub::default();
+        let Self { ring, tract, .. } = &mut *self;
+        let mut span = 0;
+        while span < tract.len {
+            match tract.scrub_span(ring.mirror(), span)? {
+                None => {}
+                Some(crate::parity::Scrubbed::Clean) => out.clean += 1,
+                Some(crate::parity::Scrubbed::Mended(writes)) => {
+                    out.mended += 1;
+                    out.written += writes.len() as u64;
+                }
+                Some(crate::parity::Scrubbed::Unplaced) => out.unplaced.push(span),
+            }
+            span += crate::parity::SPAN;
+        }
+        Ok(out)
+    }
+
     /// Whether the open's walk is done: the live set known, every write going without waiting.
     pub fn settled(&self) -> bool {
         self.settling.is_none()
@@ -2953,4 +2975,17 @@ mod tests {
         assert_eq!(reserve_run(&t, N, 1, 24), Some(LEN - 40));
         assert_eq!(reserve_run(&t, N, 1, 25), None);
     }
+}
+
+/// What a whole pass over a woven vault's parity found ([`Vault::scrub`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Scrub {
+    /// Spans that check against their own parity.
+    pub clean: u64,
+    /// Spans that did not and were brought back to it.
+    pub mended: u64,
+    /// Blocks written doing so.
+    pub written: u64,
+    /// Spans that do not check and whose parity does not say which blocks are at fault, by first tract position: nothing was written in them, and their live blocks are still mended at their reads.
+    pub unplaced: Vec<u64>,
 }
