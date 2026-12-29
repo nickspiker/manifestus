@@ -48,9 +48,15 @@ fn parity_holds(dev: &MemDev, spans: u64, plow: u64, whole: bool) {
 
 /// [`parity_holds`] over any way of reading a tract position.
 fn parity_holds_at(at: &dyn Fn(u64) -> manifestus::Block, spans: u64, plow: u64, whole: bool) {
+    parity_holds_but(at, spans, plow, whole, &[])
+}
+
+/// [`parity_holds_at`] with the spans of `held` runs (tract position, blocks) left out: they are outside the parity.
+fn parity_holds_but(at: &dyn Fn(u64) -> manifestus::Block, spans: u64, plow: u64, whole: bool, held: &[(u64, u64)]) {
+    let is_held = |pos: u64| held.iter().any(|&(s, n)| pos >= s && pos - s < n);
     for r in 0..spans * SPAN_ROWS {
         let start = r << ROW_LOG2;
-        if r % SPAN_ROWS == SPAN_ROWS - 1 {
+        if r % SPAN_ROWS == SPAN_ROWS - 1 || is_held(start) {
             continue;
         }
         if !whole && start + ROW > plow {
@@ -81,7 +87,7 @@ fn parity_holds_at(at: &dyn Fn(u64) -> manifestus::Block, spans: u64, plow: u64,
     }
     for s in 0..spans {
         let start = s * SPAN;
-        if (start <= plow && plow < start + SPAN) || (!whole && start > plow) {
+        if (start <= plow && plow < start + SPAN) || (!whole && start > plow) || is_held(start) {
             continue;
         }
         for c in 0..ROW - 1 {
@@ -507,4 +513,62 @@ fn a_woven_vault_alternates_over_two_devices() {
         }
     }
     assert!(found >= 12, "{found}");
+}
+
+/// A woven tract holds an extent as whole spans outside the parity, one copy (the owner: "RAW SPEED (for Lumis clips)", "Confirm, one copy"): the plow steps over it lap after lap, its blocks read back as written and are never written by anything else, the spans around it keep their parity, and removed its spans are woven again.
+/// On one device and alternating over two.
+#[test]
+fn a_woven_tract_holds_an_extent_as_whole_spans() {
+    for two in [false, true] {
+        let blocks = 24 * SPAN;
+        let power = Power::on();
+        let (a, b) = if two { (MemDev::fixed(RING + blocks / 2, &power), MemDev::fixed(RING + blocks / 2, &power)) } else { (MemDev::fixed(RING + blocks, &power), MemDev::fixed(RING, &power)) };
+        let mirror = |a: &MemDev, b: &MemDev| if two { Mirror::new(a.clone(), b.clone()) } else { Mirror::from_parts(Some(a.clone()), None::<MemDev>).unwrap() };
+        let at = |pos: u64| if !two { a.peek(RING + pos) } else if pos & 1 == 0 { a.peek(RING + (pos >> 1)) } else { b.peek(RING + (pos >> 1)) };
+        let spans = blocks / SPAN;
+        let mut v: V = Vault::open_woven(mirror(&a, &b), HOST_RING_LOG2, 1_000, DeletePolicy::UnlinkOnly).unwrap();
+        let mut want: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        let mut turn = 0u64;
+        let mut puts = |v: &mut V, want: &mut BTreeMap<u64, Vec<u8>>, until: u64| {
+            while v.tract_blocks_plowed() < until {
+                turn += 1;
+                let i = turn % 40;
+                let value = val(i, turn, if i % 5 == 0 { 30_000 } else { 300 });
+                v.put_batch(&[(&key(i), value.as_slice())], 2_000 + turn as i64).unwrap();
+                want.insert(i, value);
+            }
+        };
+        puts(&mut v, &mut want, SPAN + 40);
+        // 300 blocks asked: two spans given, at a span's start.
+        let name = key(777_000);
+        let e = v.extent_reserve(&name, &key(1), 300, 5_000).unwrap();
+        assert_eq!((e.first % SPAN, e.blocks), (0, 2 * SPAN), "two={two}");
+        let raw: Vec<manifestus::Block> = (0..e.blocks).map(|i| { let mut blk = [0u8; manifestus::BLOCK]; blk.copy_from_slice(&val(900_000 + i, 0, manifestus::BLOCK)); blk }).collect();
+        v.extent_write(&name, 0, &raw).unwrap();
+        // Three laps of puts around it, with a reopen.
+        puts(&mut v, &mut want, 2 * blocks);
+        drop(v);
+        let mut v: V = Vault::open_woven(mirror(&a, &b), HOST_RING_LOG2, 6_000, DeletePolicy::UnlinkOnly).unwrap();
+        puts(&mut v, &mut want, 3 * blocks + SPAN);
+        reads_back(&mut v, &want);
+        agrees(&mut v);
+        let mut got = vec![ZERO_BLOCK; e.blocks as usize];
+        v.extent_read(&name, 0, &mut got).unwrap();
+        assert!(got == raw, "two={two}: the extent reads back as written");
+        assert!((0..e.blocks).all(|i| at(e.first + i) == raw[i as usize]), "two={two}: its blocks lie at its positions, one copy");
+        parity_holds_but(&at, spans, plow_of(&v), true, &[(e.first, e.blocks)]);
+        let pass = v.scrub().unwrap();
+        assert_eq!((pass.mended, pass.unplaced.len()), (0, 0), "two={two}: {pass:?}");
+        assert_eq!(pass.clean, spans - 3, "two={two}: every span but the plow's and the extent's two");
+        // Sealed at 100 blocks: one span kept. Removed: woven again once the fence lets it go and the plow comes round.
+        let sealed = v.extent_seal(&name, 100 * manifestus::BLOCK as u64, [7; 32], 7_000).unwrap();
+        assert_eq!(sealed.blocks, SPAN, "two={two}");
+        assert!(v.extent_remove(&name, 7_001).unwrap());
+        puts(&mut v, &mut want, 6 * blocks);
+        reads_back(&mut v, &want);
+        agrees(&mut v);
+        parity_holds_but(&at, spans, plow_of(&v), true, &[]);
+        let pass = v.scrub().unwrap();
+        assert_eq!((pass.clean, pass.mended, pass.unplaced.len()), (spans - 1, 0, 0), "two={two}: {pass:?}");
+    }
 }

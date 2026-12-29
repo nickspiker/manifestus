@@ -155,6 +155,13 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         }
     }
 
+    /// What an extent's run starts on and is a whole count of: a block, or on a woven tract a span.
+    /// A woven tract's span is either woven, with its parity in it, or held whole: an extent's blocks are written in place by their owner, which no row or column of parity could follow, so its run is whole spans and outside the parity.
+    /// Its blocks are then the extent's one copy (the owner, 2026-12-28: "Confirm, one copy"), and over two devices they alternate like everything else in the tract: the even blocks on the first, the odd on the second (ferros docs/ONE-VAULT.md "One copy, block by block").
+    fn extent_edge(&self) -> u64 {
+        if self.tract.weave.is_some() { crate::parity::SPAN } else { 1 }
+    }
+
     /// A run of `n` consecutive blocks an extent may take, as a tract position: clean space under the fence, no held block, the reap's and the removals' room left beside it (`reserve_run`, `residence_floor`).
     /// Where there is none now: commits while only the fence is in the way, reap windows while there is dead space to turn into room, then one grow sized to the run; a tract that still has none says TractFull.
     fn extent_place(&mut self, n: u64, now: i64) -> Result<u64> {
@@ -164,7 +171,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         // It ends: the fence's commits are counted (and counted again only after the one grow), the reap's windows are counted against a lap, and the grow happens once.
         loop {
             let floor = residence_floor(&self.tract, self.bounded());
-            if let Some(s) = reserve_run(&self.tract, n, 1, floor) {
+            if let Some(s) = reserve_run(&self.tract, n, self.extent_edge(), floor) {
                 return Ok(s);
             }
             let clean = self.tract.clean_blocks();
@@ -218,6 +225,8 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         }
         // Refused before anything is reserved where the name holds a value.
         self.leaf_get(name)?;
+        // On a woven tract the run is whole spans (`extent_edge`), so the extent is given the rest of its last span too.
+        let blocks = blocks.next_multiple_of(self.extent_edge());
         let first = self.extent_place(blocks, now)?;
         let extent = Extent { name: *name, owner: *owner, first, blocks, bytes: 0, hash: [0; 32], sealed: false, at: now };
         // Held before the leaf is appended, so the plow steps over the run from this moment.
@@ -276,16 +285,18 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         self.settle()?;
         let floor = residence_floor(&self.tract, self.bounded());
         // The longest `n` `reserve_run` grants: a run of `n` blocks holds a run of every shorter length at the same place, so the grants are every length up to the answer and the halving finds it.
-        let (mut lo, mut hi) = (0u64, self.tract.clean_blocks());
+        // Counted in the extent's own step: blocks, or whole spans on a woven tract.
+        let step = self.extent_edge();
+        let (mut lo, mut hi) = (0u64, self.tract.clean_blocks() / step);
         while lo < hi {
             let mid = lo + (hi - lo).div_ceil(2);
-            if reserve_run(&self.tract, mid, 1, floor).is_some() {
+            if reserve_run(&self.tract, mid * step, step, floor).is_some() {
                 lo = mid;
             } else {
                 hi = mid - 1;
             }
         }
-        Ok(lo)
+        Ok(lo * step)
     }
 
     /// Write `blocks` into the open extent under `name` from its block `at_block`, on both copies, each written and read back. No commit: the extent's leaf already names the run.
@@ -367,7 +378,7 @@ impl<A: BlockDev, B: BlockDev> Vault<A, B> {
         }
         // WHY the max: a seal of no bytes needs no blocks, but an extent is a run of at least one (the leaf's decoder refuses a run of none, as the walk must be able to mark it).
         // PROOF: without it an empty sealed extent's leaf would be refused at the next open, and the vault with it.
-        let keep = need.max(1);
+        let keep = need.max(1).next_multiple_of(self.extent_edge());
         // An extent this session did not reserve, or one written while a copy was away: a block being written at a power cut can differ between the copies, so the kept blocks are read from the first copy and written to both.
         if !self.ext_fresh.contains(name) {
             let mut buf: Vec<Block> = Vec::new();

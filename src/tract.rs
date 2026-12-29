@@ -251,8 +251,13 @@ impl Tract {
     /// Refused with nothing staged, as the mirrored append is: `TractFull`, `Fenced`, and `Corrupt` for a held run or a back append, which a woven tract does not have yet.
     fn append_woven<A: BlockDev, B: BlockDev>(&mut self, mirror: &mut Mirror<A, B>, live: &dyn Liveness, n: u64, mut make: impl FnMut(u64) -> Block) -> Result<Vec<u64>> {
         use crate::parity::{column, is_reserved, row, span_start, ROW, SPAN, SPAN_ROWS};
-        if self.back || !self.held.is_empty() {
-            return Err(Error::Corrupt("a woven tract holds no residence, extent or clip yet".into()));
+        if self.back {
+            return Err(Error::Corrupt("a woven tract takes no append at its back yet".into()));
+        }
+        // A held run of a woven tract is whole spans: a span is either woven, with its parity in it, or held whole and outside the parity (a thing kept twice, block beside block, or a clip's one copy), so no row or column ever has a block in it that is written in place.
+        // WHY the check: the runs are the vault's, read off a root entry or a leaf. PROOF: a held run that cut a span would leave that span's rows short of positions the weaver counts on, and its parity would be written into the run.
+        if self.held.iter().any(|&(s, hn)| s % SPAN != 0 || hn % SPAN != 0) {
+            return Err(Error::Corrupt("a held run of a woven tract that is not whole spans".into()));
         }
         if n == 0 {
             return Ok(Vec::new());
@@ -261,13 +266,20 @@ impl Tract {
         let mut steps: Vec<Option<u64>> = Vec::with_capacity(n as usize + 1);
         let mut placed: Vec<u64> = Vec::with_capacity(n as usize);
         let mut cur = self.plow;
-        let room = self.clean_blocks();
+        // The clean stretch from the plow, held spans and all: the walk's positions are counted along it, and the held ones it steps over are part of the distance.
+        // WHY saturating_sub: as in `clean_blocks`.
+        let room = self.edge().saturating_sub(self.plow);
         while (placed.len() as u64) < n {
             // WHY: the walk ends when the clean space does. PROOF: without it a walk for more blocks than are clean would go on round the tract and place them on live content, which the room check after the loop would then refuse only after the lap guard had let it thru on a live set still filling.
             if cur - self.plow >= room {
                 return Err(Error::TractFull);
             }
             let pos = cur % self.len;
+            // A held run is stepped over whole; it is whole spans, so the plow meets it only at a span's start.
+            if let Some(&(hs, hn)) = self.held.iter().find(|&&(hs, hn)| pos >= hs && pos - hs < hn) {
+                cur += hs + hn - pos;
+                continue;
+            }
             if row(pos) == SPAN_ROWS - 1 {
                 steps.push(None);
                 cur += SPAN - (pos - span_start(pos));
@@ -363,6 +375,9 @@ impl Tract {
         if lba >= self.len {
             return Err(Error::Bounds(lba));
         }
+        if self.is_held(lba) {
+            return Err(Error::Corrupt("a held span has no parity to mend from".into()));
+        }
         let (base, len) = (self.base, self.len);
         let made = crate::parity::mend(
             lba,
@@ -397,7 +412,8 @@ impl Tract {
     /// The span the plow stands in has no last row yet, and on the tract's first pass the spans ahead of the plow hold whatever the device held before the vault.
     pub fn span_sealed(&self, span: u64) -> bool {
         let at = crate::parity::span_start(self.plow % self.len);
-        span != at && (self.plow >= self.len || span < at)
+        // A held span has no parity: what it holds is kept twice or is a clip's one copy.
+        span != at && (self.plow >= self.len || span < at) && !self.is_held(span)
     }
 
     /// One span checked against its own parity, with no hash, and what the parity can place written back, verified: the span starting at tract position `span`.
