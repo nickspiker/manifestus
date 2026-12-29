@@ -489,7 +489,10 @@ fn a_woven_vault_alternates_over_two_devices() {
     parity_holds_at(&|pos| at(&ga, &gb, pos), spans, plow, true);
     // The ring is on both devices, block for block.
     assert!((0..RING).all(|l| ga.peek(l) == gb.peek(l)), "the ring is mirrored");
-    // Neither device alone opens it, and a one-device woven vault is not opened with a second device.
+    // The two are halves and not copies: making one the same as the other is refused, and neither is touched.
+    let (ra, rb) = (ga.rebooted(), gb.rebooted());
+    assert!(manifestus::verified_replicate(&mut ra.clone(), &mut rb.clone(), HOST_RING_LOG2).is_err());
+    assert!((0..RING + half).all(|l| ra.peek(l) == ga.peek(l) && rb.peek(l) == gb.peek(l)), "a refused replication writes nothing");
     assert!(Vault::<MemDev, MemDev>::open_woven(Mirror::from_parts(Some(ga.rebooted()), None::<MemDev>).unwrap(), HOST_RING_LOG2, 5_000, DeletePolicy::UnlinkOnly).is_err());
     let lone = MemDev::fixed(RING + half, &power);
     drop(open(&lone, 1_000));

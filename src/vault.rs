@@ -2721,6 +2721,21 @@ fn replicate_reporting<A: BlockDev, B: BlockDev>(
     let (la, gen_a, slot_a) = resolve_layout(a, ring_log2, geometry)?;
     let (lb, gen_b, slot_b) = resolve_layout(b, ring_log2, geometry)?;
 
+    // A woven vault alternating over two devices is one copy: the two devices are its halves, never copies of each other.
+    // WHY/PROOF: the head entry is read off the device, and nothing else says the two are halves; a half whose ring is one commit behind would otherwise be written over with the other half's blocks, and every block it alone holds would be lost.
+    for (side, layout, gen, slot) in [(0u8, &la, gen_a, slot_a), (1, &lb, gen_b, slot_b)] {
+        if gen.is_none() {
+            continue;
+        }
+        let mut head = ZERO_BLOCK;
+        if side == 0 { a.read(layout.spine_base + slot, &mut head)? } else { b.read(layout.spine_base + slot, &mut head)? };
+        if let crate::ring::Classified::Valid(e) = crate::ring::classify(&head, slot, Some(layout.ring_log2)) {
+            if e.woven == 2 {
+                return Err(Error::Corrupt("a woven vault alternating over two devices has no second copy to be made the same".into()));
+            }
+        }
+    }
+
     // CONVERGED FAST PATH (2026-09-10, photon on Android: the live walk below read every live block of BOTH mirrors at every open — 72 MB a side, five seconds on the screen thread, Android's ANR threshold to the second). Same generation in the same slot of the same residence, byte-identical head block (it carries the Merkle root, so a same-gen split brain reads as different) and equal extents ⇒ the committed state is the same on both sides, and every live block reached both devices before that head was committed (a secondary that failed a data write is dropped for the session and never receives the commit, so its generation lags and the walk runs). Nothing to reconcile.
     // The newest root entry of each side (None on the host profile): a side one root entry behind is not converged, whatever its spine says.
     let (root_a, root_b) = (la.root.as_ref().map(|r| r.gen), lb.root.as_ref().map(|r| r.gen));
