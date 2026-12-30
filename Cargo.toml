@@ -27,6 +27,12 @@ name = "vaultinfo"
 path = "src/bin/vaultinfo.rs"
 required-features = ["std"]
 
+# The vault repair tool: host-only, like the inspector.
+[[bin]]
+name = "vaultfix"
+path = "src/bin/vaultfix.rs"
+required-features = ["std"]
+
 [dev-dependencies]
 tempfile = "3"
 
